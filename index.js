@@ -13,17 +13,19 @@ const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
 /**
  * Editable configuration schema for the Host plugin.
  *
- * Types and defaults are declared here so DSH can render the settings form and
- * reject values of the wrong type at write time. Filesystem existence, ranges,
- * and positive-integer checks stay in `resolveRuntime`, which the schema cannot
- * express; `resolveRuntime` refuses the same wrong types instead of coercing.
+ * Types, defaults and numeric bounds are declared here so DSH can render the
+ * settings form and reject impossible values at write time. Filesystem
+ * existence and the positive-integer requirement for the two timeout keys stay
+ * in `resolveRuntime`, which repeats the range checks and refuses wrong types
+ * instead of coercing; the real timeout is also capped again by DSH's MCP
+ * manager (MAX_TIMER_DELAY_MS).
  */
 export const Config = Schema.object({
   serverName: Schema.string().default(DEFAULT_RUNTIME_CONFIG.serverName),
-  idleTimeoutSeconds: Schema.number().default(DEFAULT_RUNTIME_CONFIG.idleTimeoutSeconds),
-  tmpMaxSizeMiB: Schema.number().default(DEFAULT_RUNTIME_CONFIG.tmpMaxSizeMiB),
-  toolCallTimeoutMs: Schema.number().default(DEFAULT_RUNTIME_CONFIG.toolCallTimeoutMs),
-  startupTimeoutMs: Schema.number().default(DEFAULT_RUNTIME_CONFIG.startupTimeoutMs),
+  idleTimeoutSeconds: Schema.number().min(0).default(DEFAULT_RUNTIME_CONFIG.idleTimeoutSeconds),
+  tmpMaxSizeMiB: Schema.number().min(0).default(DEFAULT_RUNTIME_CONFIG.tmpMaxSizeMiB),
+  toolCallTimeoutMs: Schema.number().min(1).max(2147483647).default(DEFAULT_RUNTIME_CONFIG.toolCallTimeoutMs),
+  startupTimeoutMs: Schema.number().min(1).max(2147483647).default(DEFAULT_RUNTIME_CONFIG.startupTimeoutMs),
   pythonPath: Schema.string(),
   matlabExe: Schema.string(),
   workspace: Schema.string(),

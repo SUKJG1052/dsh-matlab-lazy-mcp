@@ -37,7 +37,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -81,6 +81,11 @@ CLEANUP_STATUS_FILE = STATE_DIR / "shared_matlab.cleanup.txt"
 CLEANUP_STATUS_MAX_BYTES = 1024
 LOCK_FILE = STATE_DIR / "shared_matlab.launcher.lock"
 GEN_FILE = STATE_DIR / "shared_matlab.gen"
+LEASE_DIR = STATE_DIR / "launchers"
+# One lease file per launcher connection, named by the launcher's own PID. The
+# file's mtime is refreshed on every MATLAB request, so peers can tell whether
+# anyone is still using the shared session.
+LEASE_FILE = LEASE_DIR / f"{os.getpid()}.lease"
 LOCK_POLL_SECONDS = 0.25
 
 def _probe_matlab_exe() -> Path | None:
@@ -118,15 +123,19 @@ HEALTH_CACHE_TTL_SECONDS = 3.0  # admission-only fast path in ensure_shared_matl
 HOLDER_SHUTDOWN_BUDGET = 15.0  # _stop_holder(): holder.wait timeout
 MAIN_EXIT_STOP_BUDGET = 30.0  # main() finally: wait for holder to stop MATLAB
 STOP_WAIT_SECONDS = 45.0  # idle_monitor(): wait for holder to stop MATLAB
+# Per-operation lock budgets.  The lock now protects a single session
+# transition instead of an entire DSH connection, so one launcher can start,
+# reuse, or reclaim the shared session without blocking another launcher's
+# MCP handshake for minutes.
+PREPARE_LOCK_WAIT_SECONDS = 5.0  # _run_proxy(): startup cleanup
+EXIT_LOCK_WAIT_SECONDS = 5.0  # _run_proxy() finally: final stop decision
+# A launcher lease older than this belongs to a process that no longer exists.
+LAUNCHER_LEASE_MAX_AGE_SECONDS = 7 * 24 * 3600.0
 # Replaceable clock references: tests patch these module attributes with
 # ``mock.patch.object`` to drive the wait loops deterministically.
 _now = time.monotonic
 _sleep = time.sleep
 _wall_now = time.time
-# Process-role flags set only by main(): the lock owner runs the normal flow,
-# while a fallback launcher that could not take the lock is reuse-only.
-_LAUNCHER_LOCK_HELD = False
-_SECONDARY_LAUNCHER = False
 # (monotonic timestamp, healthy) admission cache; never authorises deletion/stop.
 _health_cache: tuple[float, bool] | None = None
 MATLAB_REQUEST_METHODS = frozenset(
@@ -472,6 +481,172 @@ def _release_launcher_lock(handle) -> None:
         pass
 
 
+@contextmanager
+def _launcher_lock(wait_timeout: float = SESSION_WAIT_SECONDS):
+    """Hold the cross-process launcher lock for one session transition.
+
+    Only MATLAB start/stop/cleanup decisions run under the lock.  A launcher
+    never keeps the byte lock merely because its MCP connection is open, so a
+    second DSH process is not forced into a permanent reuse-only state.
+    """
+    handle = _acquire_launcher_lock(wait_timeout)
+    try:
+        yield handle is not None
+    finally:
+        _release_launcher_lock(handle)
+
+
+def _touch_launcher_lease() -> None:
+    """Publish this launcher's liveness and latest MATLAB activity."""
+    try:
+        LEASE_DIR.mkdir(parents=True, exist_ok=True)
+        LEASE_FILE.touch(exist_ok=True)
+    except OSError:
+        pass
+
+
+def _remove_launcher_lease() -> None:
+    try:
+        LEASE_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _other_launcher_leases(*, max_age: float | None = None) -> list[float]:
+    """Return mtimes of other live launcher leases, pruning dead ones.
+
+    A lease is the file a launcher connection creates for itself; its mtime is
+    refreshed on every MATLAB request.  Dead PIDs and over-age entries are
+    removed so a killed DSH process cannot pin the shared session forever.
+    """
+    now = _wall_now()
+    mtimes: list[float] = []
+    try:
+        entries = list(LEASE_DIR.iterdir())
+    except OSError:
+        return mtimes
+    for entry in entries:
+        if entry.name == LEASE_FILE.name:
+            continue
+        if not entry.name.endswith(".lease"):
+            continue
+        try:
+            modified = entry.stat().st_mtime
+        except OSError:
+            continue
+        age = max(0.0, now - modified)
+        if not _process_alive(entry.stem) or (
+            max_age is not None and age > max_age
+        ):
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        mtimes.append(modified)
+    return mtimes
+
+
+def _peer_launcher_active(idle_timeout: float) -> bool:
+    """True when another live launcher used MATLAB inside the idle window."""
+    for modified in _other_launcher_leases():
+        if idle_timeout <= 0 or _wall_now() - modified <= idle_timeout:
+            return True
+    return False
+
+
+def _peer_launcher_alive() -> bool:
+    """True when another live launcher connection still exists."""
+    return bool(_other_launcher_leases(max_age=LAUNCHER_LEASE_MAX_AGE_SECONDS))
+
+
+def _read_text_safe(path: Path) -> str | None:
+    """Read a state file without turning a concurrent delete into a crash."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _live_holder_pid() -> int | None:
+    """Holder PID of a shared session that is still being held, if any."""
+    info = _read_json(HOLDER_INFO)
+    if not info:
+        return None
+    try:
+        pid = int(info.get("holder_pid", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    return pid if pid > 0 and _process_alive(pid) else None
+
+
+def _kill_tree(pid: int, timeout: float = 20.0) -> bool:
+    """Kill one Windows process tree; best effort, never raises."""
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=timeout,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        return False
+
+
+def _reclaim_orphan_matlab() -> bool:
+    """Force-stop a MATLAB whose holder died before it could be shut down."""
+    if _live_holder_pid() is not None:
+        return False
+    info = _read_json(PID_FILE) or _read_json(HOLDER_INFO) or {}
+    try:
+        matlab_pid = int(info.get("matlab_pid", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if matlab_pid <= 0 or not _process_alive(matlab_pid):
+        return False
+    return _kill_tree(matlab_pid, timeout=15)
+
+
+def _wait_for_healthy_session(timeout: float) -> bool:
+    """Wait for a holder that another launcher already started."""
+    deadline = _now() + timeout
+    while _now() < deadline:
+        if _probe_session_healthy():
+            return True
+        if _live_holder_pid() is None:
+            # The holder vanished instead of publishing a session.
+            break
+        _sleep(0.25)
+    _invalidate_health_cache()
+    return False
+
+
+def _force_stop_orphan_session() -> bool:
+    """Stop a healthy MATLAB that no holder will ever shut down.
+
+    A holder normally consumes the STOP request.  When the holder process is
+    gone but MATLAB is still listening, the launcher owns the shutdown instead:
+    it kills the MATLAB process tree and removes the stale state files.
+    """
+    if _live_holder_pid() is not None:
+        return False
+    details = _session_details() or {}
+    try:
+        matlab_pid = int(details.get("pid", 0) or 0)
+    except (TypeError, ValueError):
+        return False
+    if matlab_pid <= 0 or not _process_alive(matlab_pid):
+        return False
+    if not _kill_tree(matlab_pid):
+        return False
+    if _process_alive(matlab_pid):
+        return False
+    _remove_holder_state_files(_read_gen())
+    _invalidate_health_cache()
+    return True
+
+
 def _acquire_launcher_lock(wait_timeout: float | None = None):
     """Become the launcher owner, or fall back to reusing a healthy session.
 
@@ -646,6 +821,10 @@ def _spawn_server(args: list[str]):
         [str(SERVER_EXE), *args],
         cwd=str(WORKSPACE_ROOT),
         stdin=subprocess.PIPE,
+        # The official server is a console-subsystem binary (PE subsystem 3).
+        # A launcher started without a console would otherwise get a visible
+        # console window for it; CREATE_NO_WINDOW keeps the plugin windowless.
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -700,8 +879,9 @@ def _clear_orphan_stop() -> None:
 def _wait_for_ready(holder) -> bool:
     deadline = _now() + SESSION_WAIT_SECONDS
     while _now() < deadline:
-        if READY_FILE.exists():
-            text = READY_FILE.read_text(encoding="utf-8", errors="replace").strip()
+        text = _read_text_safe(READY_FILE)
+        if text is not None:
+            text = text.strip()
             if text.startswith("ERROR"):
                 _stop_holder(holder)
                 if holder.poll() is not None:
@@ -717,11 +897,13 @@ def _wait_for_ready(holder) -> bool:
                             pass
                 if matlab_pid is not None:
                     details = _session_details()
-                    if (
-                        details
-                        and int(details.get("pid", 0) or 0) == matlab_pid
-                        and _tcp_listening(int(details.get("port", 0) or 0))
-                    ):
+                    try:
+                        details_pid = int((details or {}).get("pid", 0) or 0)
+                        details_port = int((details or {}).get("port", 0) or 0)
+                    except (TypeError, ValueError):
+                        details_pid = 0
+                        details_port = 0
+                    if details_pid == matlab_pid and _tcp_listening(details_port):
                         return True
         if holder.poll() is not None:
             return False
@@ -749,21 +931,22 @@ def _wait_for_stop_cleanup(timeout: float | None = None) -> bool:
 def _wait_for_previous_stop() -> None:
     if not STOP_FILE.exists():
         return
+    if _live_holder_pid() is None:
+        # Nobody can consume this request any more (the holder died before it
+        # finished); waiting the full budget would stall every new tool call.
+        _clear_orphan_stop()
+        return
     _wait_for_stop_cleanup()
 
 
 def ensure_shared_matlab() -> bool:
     _ensure_dirs()
+    _touch_launcher_lease()
     _wait_for_previous_stop()
     # Admission fast path only (B-017).  Every path that might delete tmp or
     # stop/start MATLAB below re-probes freshly instead of trusting this.
     if _session_healthy_cached():
         return True
-    if _SECONDARY_LAUNCHER and not _LAUNCHER_LOCK_HELD:
-        # A fallback launcher that could not take the lock may only reuse a
-        # healthy session: it must never clean tmp or spawn a holder.
-        _invalidate_health_cache()
-        return False
 
     if not MATLAB_EXE.is_file():
         _invalidate_health_cache()
@@ -772,31 +955,60 @@ def ensure_shared_matlab() -> bool:
         _invalidate_health_cache()
         return False
 
-    # First-start / cleanup decision: fresh probe, never a cached value.
-    if _probe_session_healthy():
-        return True
+    with _launcher_lock(PREPARE_LOCK_WAIT_SECONDS) as held:
+        if not held:
+            # Another launcher is moving the shared session; this one may only
+            # reuse a session that is already (or about to become) healthy.
+            healthy = _wait_for_healthy_session(PREPARE_LOCK_WAIT_SECONDS)
+            _remember_health(healthy)
+            return healthy
+        # First-start / cleanup decision: fresh probe, never a cached value.
+        if _probe_session_healthy():
+            return True
 
-    # MATLAB is not running here, so no cache file under tmp is in use.
-    cleanup_tmp_if_needed()
-    for stale in (READY_FILE, STOP_FILE, PID_FILE, HOLDER_INFO, BOOT_STATUS_FILE):
-        try:
-            stale.unlink(missing_ok=True)
-        except OSError:
-            pass
-    # A new session gets a new generation; the holder inherits it through the
-    # environment and stamps it into READY/PID/HOLDER and its STOP ownership.
-    _bump_gen()
-    _invalidate_health_cache()
-    holder = _spawn_holder()
-    if holder is None:
-        _invalidate_health_cache()
-        return False
-    ready = _wait_for_ready(holder)
-    if ready:
-        _remember_health(True)
-    else:
-        _invalidate_health_cache()
-    return ready
+        holder_pid = _live_holder_pid()
+        if holder_pid is not None:
+            # A holder already owns (or is booting) the session.  Never spawn a
+            # second holder for the same generation: wait for its boot instead.
+            info = _read_json(HOLDER_INFO) or {}
+            try:
+                holder_gen = int(info.get("gen", -1))
+            except (TypeError, ValueError):
+                holder_gen = -1
+            if holder_gen >= 0 and holder_gen != _read_gen():
+                # An abandoned generation can never consume its STOP request.
+                _kill_tree(holder_pid)
+                holder_pid = None
+
+        if holder_pid is None:
+            _reclaim_orphan_matlab()
+            # MATLAB is not running here, so no cache file under tmp is in use.
+            cleanup_tmp_if_needed()
+            for stale in (READY_FILE, STOP_FILE, PID_FILE, HOLDER_INFO, BOOT_STATUS_FILE):
+                try:
+                    stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            # A new session gets a new generation; the holder inherits it through
+            # the environment and stamps it into READY/PID/HOLDER and STOP ownership.
+            _bump_gen()
+            _invalidate_health_cache()
+            holder = _spawn_holder()
+            if holder is None:
+                _invalidate_health_cache()
+                return False
+            ready = _wait_for_ready(holder)
+            if ready:
+                _remember_health(True)
+            else:
+                _invalidate_health_cache()
+            return ready
+
+    # Another launcher's holder is booting: wait outside the lock so that
+    # launcher can finish publishing READY/sessionDetails.
+    healthy = _wait_for_healthy_session(SESSION_WAIT_SECONDS)
+    _remember_health(healthy)
+    return healthy
 
 
 def hold_mode() -> int:
@@ -811,13 +1023,17 @@ def hold_mode() -> int:
         _write_ready_error(f"could not stage MATLAB boot script: {exc}")
         return 1
     boot_ref = str(staged_boot_m).replace("\\", "/")
+    # MATLAB string literals escape a single quote by doubling it. The path is
+    # user-configurable (dataDir/boot), so a quote in a user name must not turn
+    # into a broken ``run()`` expression.
+    boot_literal = boot_ref.replace("'", "''")
     command = [
         str(MATLAB_EXE),
         "-nodesktop",
         "-noDisplayDesktop",
         "-wait",
         "-r",
-        f"run('{boot_ref}')",
+        f"run('{boot_literal}')",
     ]
     gen = _holder_gen()
     # matlab.exe is a console-subsystem wrapper (win64\MATLAB.exe, which it
@@ -852,8 +1068,9 @@ def hold_mode() -> int:
         while True:
             if _stop_request_targets(gen):
                 break
-            if READY_FILE.exists():
-                text = READY_FILE.read_text(encoding="utf-8", errors="replace").strip()
+            ready_text = _read_text_safe(READY_FILE)
+            if ready_text is not None:
+                text = ready_text.strip()
                 if text.startswith("ERROR"):
                     break
                 if text.startswith("READY") and not ready_written:
@@ -1005,7 +1222,16 @@ def _prepare_for_startup(*, allow_prepare: bool = True) -> bool:
 
 
 def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
-    _prepare_for_startup(allow_prepare=can_prepare)
+    _ensure_dirs()
+    _touch_launcher_lease()
+    if can_prepare:
+        # Startup cleanup is a short critical section, not a process lifetime
+        # ownership claim: a second DSH process can still start the server and
+        # serve MCP immediately.
+        with _launcher_lock(PREPARE_LOCK_WAIT_SECONDS) as held:
+            _prepare_for_startup(allow_prepare=held)
+    else:
+        _prepare_for_startup(allow_prepare=False)
     try:
         MCP_LOGS_DIR.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -1014,6 +1240,7 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
     try:
         proc = _spawn_server(args)
     except OSError as exc:
+        _remove_launcher_lease()
         _remove_ephemeral_logs()
         sys.stderr.write(f"matlab-mcp launcher: failed to start server: {exc}\n")
         sys.stderr.flush()
@@ -1029,6 +1256,7 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
         "last_activity": _now(),
         "in_flight": set(),
         "shutting_down": False,
+        "stop_timed_out": False,
     }
 
     def write_to_client(raw: bytes) -> None:
@@ -1056,6 +1284,7 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
                     with state_lock:
                         state["in_flight"].discard(message_id)
                         state["last_activity"] = _now()
+                    _touch_launcher_lease()
                 write_to_client(raw)
         except Exception:
             pass
@@ -1074,30 +1303,49 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
                 ):
                     continue
             with lifecycle_lock:
-                with state_lock:
-                    if (
-                        state["shutting_down"]
-                        or not state["active"]
-                        or state["in_flight"]
-                    ):
+                with _launcher_lock() as held:
+                    if not held:
                         continue
-                    idle_for = _now() - state["last_activity"]
-                    if idle_for < idle_timeout:
+                    with state_lock:
+                        if (
+                            state["shutting_down"]
+                            or not state["active"]
+                            or state["in_flight"]
+                        ):
+                            continue
+                        idle_for = _now() - state["last_activity"]
+                        if idle_for < idle_timeout:
+                            continue
+                    # A peer launcher that is actively using the shared session
+                    # keeps it alive: only this launcher's idle timer is not
+                    # evidence that MATLAB is unused.
+                    if _peer_launcher_active(idle_timeout):
+                        with state_lock:
+                            state["last_activity"] = _now()
                         continue
-                    state["active"] = False
-                _request_shared_stop()
-                if _wait_for_stop_cleanup():
-                    # Normally the holder already cleaned tmp before removing
-                    # STOP_FILE. This repeat covers an abnormally vanished holder.
-                    cleanup_tmp_if_needed()
-                else:
-                    # Timed out: MATLAB may still be running. Never touch tmp
-                    # here; record the reason and let the next startup retry.
-                    _write_cleanup_status(
-                        "stop-timeout",
-                        phase="idle_monitor",
-                        waited_seconds=STOP_WAIT_SECONDS,
-                    )
+                    with state_lock:
+                        state["active"] = False
+                    _request_shared_stop()
+                    if _wait_for_stop_cleanup():
+                        # Normally the holder already cleaned tmp before removing
+                        # STOP_FILE. This repeat covers an abnormal holder exit.
+                        cleanup_tmp_if_needed()
+                    elif _force_stop_orphan_session():
+                        cleanup_tmp_if_needed()
+                        _write_cleanup_status(
+                            "orphan-stopped",
+                            phase="idle_monitor",
+                        )
+                    else:
+                        # Timed out: MATLAB may still be running. Never touch tmp
+                        # here; record the reason and let the next startup retry.
+                        with state_lock:
+                            state["stop_timed_out"] = True
+                        _write_cleanup_status(
+                            "stop-timeout",
+                            phase="idle_monitor",
+                            waited_seconds=STOP_WAIT_SECONDS,
+                        )
 
     client_lines: "queue.Queue[bytes | None]" = queue.Queue()
 
@@ -1141,15 +1389,24 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
             message_id = message_dict.get("id")
 
             if method in MATLAB_REQUEST_METHODS:
+                _touch_launcher_lease()
                 with state_lock:
                     state["last_activity"] = _now()
                     if message_id is not None:
                         state["in_flight"].add(message_id)
-                with lifecycle_lock:
-                    ready = ensure_shared_matlab()
+                try:
+                    with lifecycle_lock:
+                        ready = ensure_shared_matlab()
+                except Exception:
+                    # A state-file race or an unexpected probe failure must not
+                    # take down a proxy that also serves non-MATLAB tools.
+                    _invalidate_health_cache()
+                    ready = False
                 if ready:
+                    _touch_launcher_lease()
                     with state_lock:
                         state["active"] = True
+                        state["stop_timed_out"] = False
                         state["last_activity"] = _now()
                 else:
                     with state_lock:
@@ -1180,19 +1437,51 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
         idle_stop_event.set()
         with state_lock:
             state["shutting_down"] = True
-            active = state["active"]
             state["active"] = False
-        if active:
-            with lifecycle_lock:
-                _request_shared_stop()
-                if _wait_for_stop_cleanup(timeout=MAIN_EXIT_STOP_BUDGET):
-                    cleanup_tmp_if_needed()
-                else:
+            stop_timed_out = state["stop_timed_out"]
+        # Every launcher withdraws its lease and, if it turns out to be the last
+        # connection still alive, releases the shared session.  The decision is
+        # made under the launcher lock after removing this connection's lease, so
+        # two launchers exiting together cannot both see a peer and both skip the
+        # stop; a connection that never touched MATLAB still cleans up after the
+        # launcher that started it has already gone.
+        with lifecycle_lock:
+            with _launcher_lock(EXIT_LOCK_WAIT_SECONDS) as held:
+                if held:
+                    _remove_launcher_lease()
+                if not held:
                     _write_cleanup_status(
-                        "stop-timeout",
+                        "stop-busy",
                         phase="main-exit",
-                        waited_seconds=MAIN_EXIT_STOP_BUDGET,
+                        waited_seconds=EXIT_LOCK_WAIT_SECONDS,
                     )
+                elif not _probe_session_healthy() and _live_holder_pid() is None:
+                    pass  # nothing is running; keep the shared state untouched
+                elif stop_timed_out:
+                    # The idle monitor already spent STOP_WAIT_SECONDS on this
+                    # session and recorded why cleanup was skipped; do not
+                    # repeat the same wait or overwrite that record.
+                    pass
+                elif _peer_launcher_alive():
+                    # Another DSH connection is still open: closing this one
+                    # must not discard the shared workspace.
+                    pass
+                else:
+                    _request_shared_stop()
+                    if _wait_for_stop_cleanup(timeout=MAIN_EXIT_STOP_BUDGET):
+                        cleanup_tmp_if_needed()
+                    elif _force_stop_orphan_session():
+                        cleanup_tmp_if_needed()
+                        _write_cleanup_status(
+                            "orphan-stopped",
+                            phase="main-exit",
+                        )
+                    else:
+                        _write_cleanup_status(
+                            "stop-timeout",
+                            phase="main-exit",
+                            waited_seconds=MAIN_EXIT_STOP_BUDGET,
+                        )
         try:
             if proc.stdin is not None:
                 proc.stdin.close()
@@ -1217,7 +1506,6 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
 
 
 def main() -> int:
-    global _LAUNCHER_LOCK_HELD, _SECONDARY_LAUNCHER
     args = sys.argv[1:]
     if args == ["--hold"]:
         return hold_mode()
@@ -1225,20 +1513,10 @@ def main() -> int:
         sys.stderr.write(f"matlab-mcp launcher: server not found: {SERVER_EXE}\n")
         return 1
 
-    # Only the main proxy process takes the cross-process launcher lock; the
-    # detached holder (--hold) returns above and never takes the lock.
-    lock_handle = _acquire_launcher_lock()
-    _LAUNCHER_LOCK_HELD = lock_handle is not None
-    _SECONDARY_LAUNCHER = lock_handle is None
     try:
-        # A fallback launcher without the lock must not clean/prepare runtime
-        # files; the lock owner covers that in the same critical section.
-        return _run_proxy(args, can_prepare=lock_handle is not None)
+        return _run_proxy(args)
     finally:
-        if lock_handle is not None:
-            _release_launcher_lock(lock_handle)
-        _LAUNCHER_LOCK_HELD = False
-        _SECONDARY_LAUNCHER = False
+        _remove_launcher_lease()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 {
   "name": "dsh-matlab-lazy-mcp",
-  "version": "1.0.0-alpha.1",
+  "version": "1.0.0-alpha.2",
   "type": "module",
   "description": "Windows-first self-contained DSH plugin that bundles the official MathWorks MATLAB MCP Server runtime and extension manifests, connects through a no-window, lazy-start shared MATLAB session with idle shutdown and bounded temporary data cleanup, keeps only bounded runtime state and short-lived server error logs with best-effort cleanup, and registers 18 MATLAB/Simulink skills.",
   "license": "MIT",

@@ -92,9 +92,20 @@ jobs:
           $entry = @($entries | Where-Object { $_.files })[0]
           if (-not $entry) { throw 'Unable to locate the pack result in the npm pack report' }
           $paths = @($entry.files | ForEach-Object { $_.path })
-          $pattern = 'C:\\Users\\30908|F:\\MATLAB_R2026b|github\.com/your-org'
+          # Catch personal machine paths without hard-coding this repository's
+          # maintainer or drive layout. Documented placeholders such as
+          # C:\Users\<you>\... in error messages are allowed; any other real
+          # user-profile path, a root-level custom MATLAB_R20xx install, or a
+          # template repository URL fails the check.
+          #
+          # Only files authored by this repository are scanned: upstream
+          # skill references deliberately show example paths such as
+          # C:\Users\name\Downloads, and the MathWorks server binary embeds
+          # generic help strings that would be false positives.
+          $pattern = '[A-Za-z]:\\Users\\(?!<you>)[^\\\s"''<>]+|[A-Za-z]:\\MATLAB_R\d{2}[ab](?=\\|$)|github\.com/your-org'
+          $authored = @($paths | Where-Object { $_ -notmatch '^(skills|vendor)/' })
           $hits = @()
-          foreach ($rel in $paths) {
+          foreach ($rel in $authored) {
             if ($rel -match '(^|/)\.\.(/|$)' -or $rel -match '^[A-Za-z]:') { throw "Unexpected packed path: $rel" }
             $full = Join-Path (Get-Location) $rel
             if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "Packed file not found in the workspace: $rel" }
@@ -105,4 +116,4 @@ jobs:
             $details = $hits | ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
             throw "Private path or placeholder found: $($details -join '; ')"
           }
-          "Scanned $($paths.Count) packed files: no private paths or placeholders found"
+          "Scanned $($authored.Count) authored files (of $($paths.Count) packed files): no private paths or placeholders found"
