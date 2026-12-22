@@ -1,0 +1,34 @@
+# Local runtime and build artifacts
+.runtime/
+dist/
+node_modules/
+*.tgz
+__pycache__/
+*.pyc
+.mypy_cache/
+.pytest_cache/
+coverage/
+
+# Tests stay local and must never be pushed
+/test/
+/tests/
+/test-output/
+/smoke/
+*.test.mjs
+*.test.js
+*.test.ts
+*.test.py
+*.spec.mjs
+*.spec.js
+*.spec.ts
+*.spec.py
+
+# Large reference checkout, not part of the release
+/upstream/
+
+# Local environment, logs, and OS files
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db

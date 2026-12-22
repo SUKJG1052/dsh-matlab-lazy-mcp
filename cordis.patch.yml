@@ -1,0 +1,9 @@
+# P0 public bundle: one Host plugin owns MCP registration and bundled skills.
+# Registry-ready: public name dsh-matlab-lazy-mcp, no @local prefix.
+- insert:
+    - id: dsh-matlab-lazy-mcp
+      name: 'dsh-matlab-lazy-mcp'
+      config:
+        serverName: matlab
+        idleTimeoutSeconds: 300
+        tmpMaxSizeMiB: 128

@@ -1,0 +1,108 @@
+name: release-check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-contents:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Validate public metadata
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json | ConvertFrom-Json
+          if ($pkg.name -ne 'dsh-matlab-lazy-mcp') { throw 'Unexpected package name' }
+          if ($pkg.private) { throw 'private must be removed' }
+          if ($pkg.license -ne 'MIT') { throw 'Top-level license must be MIT' }
+          if ($pkg.os -notcontains 'win32') { throw 'Package must declare win32' }
+          if ($pkg.repository.url -match 'your-org') { throw 'Placeholder repository URL found' }
+          if ($pkg.files -notcontains 'LICENSE') { throw 'LICENSE must be in files whitelist' }
+          if ($pkg.files -contains 'test' -or $pkg.files -contains 'upstream') { throw 'Local-only directories must not be packed' }
+          if ($pkg.PSObject.Properties.Name -contains 'scripts' -and $pkg.scripts.PSObject.Properties.Name -contains 'test') { throw 'Test script must not be shipped' }
+      - name: Check packed file whitelist
+        shell: pwsh
+        run: |
+          $reportPath = Join-Path $env:RUNNER_TEMP 'pack-report.json'
+          npm pack --dry-run --json | Set-Content -Path $reportPath -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = Get-Content $reportPath -Raw | ConvertFrom-Json
+          $entries = if ($report -is [System.Array]) {
+            $report
+          }
+          elseif ($report.PSObject.Properties.Name -contains 'files') {
+            # ConvertFrom-Json unrolls a single-element top-level array into the entry object itself.
+            @($report)
+          }
+          else {
+            @($report.PSObject.Properties.Value)
+          }
+          $entry = @($entries | Where-Object { $_.files })[0]
+          if (-not $entry) { throw 'Unable to locate the pack result in the npm pack report' }
+          $paths = @($entry.files | ForEach-Object { $_.path })
+          if ($paths.Count -ne $entry.entryCount) { throw "Pack report is inconsistent: $($paths.Count) paths vs entryCount $($entry.entryCount)" }
+          $required = @(
+            'LICENSE',
+            'README.md',
+            'THIRD_PARTY_NOTICES.md',
+            'cordis.patch.yml',
+            'launcher/matlab_mcp_launcher.py',
+            'launcher/matlab_mcp_shared_boot.m',
+            'vendor/matlab-agentic-toolkits/v1/bin/matlab-mcp-server.exe'
+          )
+          foreach ($item in $required) {
+            if ($paths -notcontains $item) { throw "Required package file missing: $item" }
+          }
+          $forbidden = @($paths | Where-Object {
+            $_ -match '^(test|tests|upstream|\.runtime|\.github)/' -or
+            $_ -match '(^|/)[^/]*\.(test|spec)\.[^/]+$' -or
+            $_ -match '__pycache__' -or
+            $_ -match '\.pyc$'
+          })
+          if ($forbidden.Count -gt 0) { throw "Local-only files would be packed: $($forbidden -join ', ')" }
+          "Package OK: $($entry.name)@$($entry.version), $($entry.entryCount) files, $($entry.size) bytes"
+      - name: Check for private paths
+        shell: pwsh
+        run: |
+          $reportPath = Join-Path $env:RUNNER_TEMP 'pack-report.json'
+          if (-not (Test-Path -LiteralPath $reportPath)) {
+            npm pack --dry-run --json | Set-Content -Path $reportPath -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $report = Get-Content $reportPath -Raw | ConvertFrom-Json
+          $entries = if ($report -is [System.Array]) {
+            $report
+          }
+          elseif ($report.PSObject.Properties.Name -contains 'files') {
+            # ConvertFrom-Json unrolls a single-element top-level array into the entry object itself.
+            @($report)
+          }
+          else {
+            @($report.PSObject.Properties.Value)
+          }
+          $entry = @($entries | Where-Object { $_.files })[0]
+          if (-not $entry) { throw 'Unable to locate the pack result in the npm pack report' }
+          $paths = @($entry.files | ForEach-Object { $_.path })
+          $pattern = 'C:\\Users\\30908|F:\\MATLAB_R2026b|github\.com/your-org'
+          $hits = @()
+          foreach ($rel in $paths) {
+            if ($rel -match '(^|/)\.\.(/|$)' -or $rel -match '^[A-Za-z]:') { throw "Unexpected packed path: $rel" }
+            $full = Join-Path (Get-Location) $rel
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "Packed file not found in the workspace: $rel" }
+            $found = Select-String -LiteralPath $full -Pattern $pattern -AllMatches -ErrorAction Stop
+            if ($found) { $hits += $found }
+          }
+          if ($hits.Count -gt 0) {
+            $details = $hits | ForEach-Object { "$($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            throw "Private path or placeholder found: $($details -join '; ')"
+          }
+          "Scanned $($paths.Count) packed files: no private paths or placeholders found"

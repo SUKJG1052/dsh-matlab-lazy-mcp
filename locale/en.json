@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MATLAB lazy MCP",
+    "description": "Self-contained Windows plugin that bundles the official MathWorks MATLAB MCP Server runtime and extension manifests, lazily starts a shared MATLAB session with 5-minute idle shutdown, clears temporary data above 128 MiB, keeps no plugin logs, and registers 18 MATLAB and Simulink skills."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MATLAB 按需 MCP",
+    "description": "自包含的 Windows 插件：内置官方 MATLAB MCP Server 运行文件与扩展清单，按需启动共享 MATLAB、默认 5 分钟空闲回收、临时数据超过 128 MiB 自动清理且不保留插件日志，并注册 18 个 MATLAB/Simulink 技能。"
+  }
+}

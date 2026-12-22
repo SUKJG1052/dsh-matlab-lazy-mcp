@@ -1,0 +1,69 @@
+{
+  "name": "dsh-matlab-lazy-mcp",
+  "version": "1.0.0-alpha.1",
+  "type": "module",
+  "description": "Windows-first self-contained DSH plugin that bundles the official MathWorks MATLAB MCP Server runtime and extension manifests, connects through a no-window, lazy-start shared MATLAB session with idle shutdown and bounded temporary data cleanup, keeps only bounded runtime state and short-lived server error logs with best-effort cleanup, and registers 18 MATLAB/Simulink skills.",
+  "license": "MIT",
+  "author": "dsh-matlab-lazy-mcp contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SUKJG1052/dsh-matlab-lazy-mcp.git"
+  },
+  "homepage": "https://github.com/SUKJG1052/dsh-matlab-lazy-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "matlab",
+    "simulink",
+    "mcp",
+    "agentic-toolkit",
+    "windows",
+    "offline",
+    "lazy-start"
+  ],
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "launcher/matlab_mcp_launcher.py",
+    "launcher/matlab_mcp_shared_boot.m",
+    "skills",
+    "vendor",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "pack:check": "npm pack --dry-run"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": ">=3.20.0 <4"
+  },
+  "devDependencies": {
+    "@deepseek-ai/schemastery": "^3.20.0"
+  }
+}
