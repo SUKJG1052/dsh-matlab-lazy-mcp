@@ -38,9 +38,7 @@
 
 ## 安装
 
-插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)。
-
-源码中的版本号是 `1.0.0-alpha.3`（DSH 0.4.0-alpha.1 适配版）。**`v1.0.0-alpha.3` 这个 Release 标签尚未发布**，因此下面三条安装命令暂时无法使用；在它发布之前，请安装已发布的 `v1.0.0-alpha.2`，或改用本节的[从本地源码目录安装（link）](#从本地源码目录安装link)。
+插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)，当前预发布版本为 `v1.0.0-alpha.3`（适配 DSH 0.4.0-alpha.1，并修复 B-019 与 B-020）。
 
 ### 安装前确认
 
@@ -54,27 +52,21 @@
 
    - 指定 Release 标签的仓库地址（推荐，版本固定）：
 
-     ```text
-     github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.3
-     ```
-
-     > 待发布：`v1.0.0-alpha.3` 标签尚未创建。发布前请改用 `#v1.0.0-alpha.2`。
+   ```text
+   github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.3
+   ```
 
    - 或者直接填 Release 附件的下载链接：
 
-     ```text
-     https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.3/dsh-matlab-lazy-mcp-1.0.0-alpha.3.tgz
-     ```
-
-     > 待发布：该 Release 附件同样尚未上传。发布前请把路径中的 `v1.0.0-alpha.3` / `1.0.0-alpha.3` 换回 `v1.0.0-alpha.2` / `1.0.0-alpha.2`。
+   ```text
+   https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.3/dsh-matlab-lazy-mcp-1.0.0-alpha.3.tgz
+   ```
 
 不打开界面时，也可以用命令行安装（把 `YOUR_PROFILE` 换成你的 profile 名，例如 `desktop`）：
 
 ```powershell
 dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.3
 ```
-
-> 待发布：`v1.0.0-alpha.3` 标签尚未创建，这条命令现在会失败；发布前请改用 `#v1.0.0-alpha.2`。
 
 ### 从本地源码目录安装（link）
 
