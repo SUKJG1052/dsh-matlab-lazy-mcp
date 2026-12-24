@@ -26,7 +26,7 @@
 | Simulink | Simulink 工具与 12 个 Simulink 技能需要 Simulink（官方要求 R2023a+）；MATLAB 技能本身不强制 |
 | MATLAB Add-Ons | `MATLAB MCP Server Toolbox`、`MATLAB Agentic Toolkit`（MATLAB Core Tools）、`Simulink Agentic Toolkit` |
 | Python | 3.x，供 launcher 运行；`WindowsApps` 下的商店别名与 0 字节文件会被忽略 |
-| DSH | `engines.dsh` 声明为 `^0.3.0-rc.4` |
+| DSH | `engines.dsh` 声明为 `^0.3.0-rc.4 \|\| ^0.4.0-alpha.1`，即 `>=0.3.0-rc.4 <0.4.0-0` 与 `>=0.4.0-alpha.1 <0.5.0-0` 两条相邻大版本线；0.5.0 起拒绝 |
 
 本机实际安装的 Add-On 目录名（boot 脚本按前缀匹配并选取最高版本，版本号不必一致）：
 
@@ -38,7 +38,9 @@
 
 ## 安装
 
-插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)，当前预发布版本为 `v1.0.0-alpha.2`。
+插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)。
+
+源码中的版本号是 `1.0.0-alpha.3`（DSH 0.4.0-alpha.1 适配版）。**`v1.0.0-alpha.3` 这个 Release 标签尚未发布**，因此下面三条安装命令暂时无法使用；在它发布之前，请安装已发布的 `v1.0.0-alpha.2`，或改用本节的[从本地源码目录安装（link）](#从本地源码目录安装link)。
 
 ### 安装前确认
 
@@ -53,20 +55,50 @@
    - 指定 Release 标签的仓库地址（推荐，版本固定）：
 
      ```text
-     github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.2
+     github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.3
      ```
+
+     > 待发布：`v1.0.0-alpha.3` 标签尚未创建。发布前请改用 `#v1.0.0-alpha.2`。
 
    - 或者直接填 Release 附件的下载链接：
 
      ```text
-     https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.2/dsh-matlab-lazy-mcp-1.0.0-alpha.2.tgz
+     https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.3/dsh-matlab-lazy-mcp-1.0.0-alpha.3.tgz
      ```
+
+     > 待发布：该 Release 附件同样尚未上传。发布前请把路径中的 `v1.0.0-alpha.3` / `1.0.0-alpha.3` 换回 `v1.0.0-alpha.2` / `1.0.0-alpha.2`。
 
 不打开界面时，也可以用命令行安装（把 `YOUR_PROFILE` 换成你的 profile 名，例如 `desktop`）：
 
 ```powershell
-dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.2
+dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.3
 ```
+
+> 待发布：`v1.0.0-alpha.3` 标签尚未创建，这条命令现在会失败；发布前请改用 `#v1.0.0-alpha.2`。
+
+### 从本地源码目录安装（link）
+
+开发或本地调试时，可以把 profile 直接指向这份源码目录，改代码后无需重新打包：
+
+```json
+{
+  "dependencies": {
+    "dsh-matlab-lazy-mcp": "link:C:/path/to/dsh-matlab-lazy-mcp"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": ["...", "dsh-matlab-lazy-mcp"]
+    }
+  }
+}
+```
+
+然后在 profile 目录执行 `dsh plugin --profile YOUR_PROFILE install`。
+
+**两个必须注意的差异**（与 GitHub 分发的 `.tgz` 相比）：
+
+1. **源码版需要运行时依赖**。源码的 `index.js` 会 `import '@deepseek-ai/schemastery'`，`lib/skills.js` 会 `import 'yaml'`。这些包来自仓库自己的 `node_modules/`，而该目录在 `.gitignore` 里——**重新 clone 或清理后必须先 `npm install`**，否则 link 安装会因找不到这两个包而加载失败。
+2. **patch 行的 `id` 与 `name` 必须与包名一致**。包名是 `dsh-matlab-lazy-mcp`（不是旧的自包含包名 `@local/dsh-matlab-lazy-mcp-standalone`）。若在 `cordis.patch.yml` 里用旧 `id` / `name` 覆盖配置，该 patch 会匹配不到行而被静默跳过，你改的 `workspace` / `dataDir` 就不会生效。
 
 ### 安装后检查
 
@@ -79,7 +111,9 @@ dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.
 
 ### 与旧插件冲突
 
-默认 `serverName: matlab`。如果 profile 里已有其他插件或配置注册了 `matlab`（例如旧的 `@local/dsh-matlab-lazy-mcp-standalone`，或手工添加的 `mcp-server-matlab` 行），DSH 会在加载时报冲突。先停用旧插件，或把本插件的 `serverName` 改成唯一名字（工具前缀随之变为 `mcp__<serverName>__*`）。
+默认 `serverName: matlab`。如果 profile 里已有其他插件或配置注册了 `matlab`（例如旧的自包含包 `@local/dsh-matlab-lazy-mcp-standalone`，或手工添加的 `mcp-server-matlab` 行），DSH 会在加载时报冲突。先停用旧插件，或把本插件的 `serverName` 改成唯一名字（工具前缀随之变为 `mcp__<serverName>__*`）。
+
+从旧的自包含包迁到本包时，包名会由 `@local/dsh-matlab-lazy-mcp-standalone` 变为 `dsh-matlab-lazy-mcp`；`package.json` 的 `dependencies`、`dsh.profile.bundles` 以及 `cordis.patch.yml` 里对应的 `id` / `name` 三处都要同步改，否则旧的 patch 覆盖会失效。
 
 ## 配置
 
@@ -178,7 +212,7 @@ python -m unittest discover -s test -p "test_*.py"   # Python launcher 测试（
 - `yaml`（`^2.9.1`，ISC）：解析技能 frontmatter；在 `dependencies` 中，安装插件时作为独立 npm 包获取，不随 tgz 打包。
 - `@deepseek-ai/schemastery`（`>=3.20.0 <4`）：`Config` schema 运行时；在 `peerDependencies` 中，由 DSH profile 提供，不随 tgz 打包；仓库内 `devDependencies` 的 `^3.20.0` 仅用于本地测试解析。
 
-在 DSH 0.3.0-rc.4 的源码中核对过：`mcpManager.register()` 与 `skills.register()` 都会把注册绑定到调用方插件的 fiber，插件卸载或 HMR 重载时自动撤销，不需要在 `apply` 里额外返回清理函数。
+在 DSH 0.4.0-alpha.1 的源码中核对过：`mcpManager.register()` 与 `skills.register()` 都会把注册绑定到调用方插件的 fiber，插件卸载或 HMR 重载时自动撤销，不需要在 `apply` 里额外返回清理函数。
 
 ## 许可
 

@@ -79,6 +79,12 @@ HOLDER_INFO = STATE_DIR / "shared_matlab.holder.json"
 BOOT_STATUS_FILE = STATE_DIR / "shared_matlab.boot_status.txt"
 CLEANUP_STATUS_FILE = STATE_DIR / "shared_matlab.cleanup.txt"
 CLEANUP_STATUS_MAX_BYTES = 1024
+# Longest `--log-folder` the official server can use (B-020).  It binds an
+# AF_UNIX watchdog socket there, and Windows refuses the bind once that path
+# passes its socket-path limit.  Measured on this machine: a log folder of 80
+# characters still starts and 81 exits 1 with "Failed to initialize MCP
+# Server", i.e. the fixed "watchdog-<id>.sock" suffix is what has to fit.
+LOG_FOLDER_MAX_PATH = 80
 LOCK_FILE = STATE_DIR / "shared_matlab.launcher.lock"
 GEN_FILE = STATE_DIR / "shared_matlab.gen"
 LEASE_DIR = STATE_DIR / "launchers"
@@ -1221,6 +1227,33 @@ def _prepare_for_startup(*, allow_prepare: bool = True) -> bool:
     return healthy
 
 
+def _log_folder_too_long() -> str | None:
+    """Report a log folder the official server cannot open, or None (B-020).
+
+    The server binds an ``AF_UNIX`` watchdog socket inside ``--log-folder``
+    (``watchdog-<id>.sock``).  Windows rejects the bind once that path exceeds
+    its socket-path limit, and the server then exits 1 with a generic
+    "Failed to initialize MCP Server" that says nothing about the cause.
+    Measured on this machine: a log folder of 80 characters still starts and
+    81 no longer does, so the fixed socket-file suffix is what has to fit.
+
+    Checking here turns a silent startup failure into an actionable message
+    naming the knob to change (``dataDir``, which owns the log folder).
+    """
+    folder = str(MCP_LOGS_DIR)
+    if len(folder) <= LOG_FOLDER_MAX_PATH:
+        return None
+    return (
+        "log folder path is too long for the official server: "
+        f"{folder} is {len(folder)} characters, the limit is "
+        f"{LOG_FOLDER_MAX_PATH} (its watchdog socket must fit the Windows "
+        'AF_UNIX path limit). The server would exit 1 with "Failed to '
+        'initialize MCP Server". Set config.dataDir to a shorter directory so '
+        f"that <dataDir>{os.sep}mcp-error-logs stays within "
+        f"{LOG_FOLDER_MAX_PATH} characters."
+    )
+
+
 def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
     _ensure_dirs()
     _touch_launcher_lease()
@@ -1237,6 +1270,13 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
     except OSError:
         pass
     idle_timeout = _idle_timeout_seconds()
+    too_long = _log_folder_too_long()
+    if too_long is not None:
+        _remove_launcher_lease()
+        _remove_ephemeral_logs()
+        sys.stderr.write(f"matlab-mcp launcher: {too_long}\n")
+        sys.stderr.flush()
+        return 1
     try:
         proc = _spawn_server(args)
     except OSError as exc:
@@ -1505,6 +1545,30 @@ def _run_proxy(args: list[str], *, can_prepare: bool = True) -> int:
     return rc
 
 
+def _exit_without_finalizing(code: int) -> None:
+    """Leave without CPython's interpreter finalisation (B-019).
+
+    The proxy's daemon stdin reader sits blocked in
+    ``sys.stdin.buffer.readline`` for the whole life of the connection.  When
+    the server dies and the main loop ends, finalisation tries to acquire the
+    buffer lock that reader still holds, aborts with ``_enter_buffered_busy``
+    and the process exits 0xC0000005 -- the server's real code is lost, and a
+    crashed server can look like success.  Waking a read blocked on a pipe has
+    no portable answer, so skip finalisation: flush what the client must see
+    and exit with the real code.
+
+    Called from ``main`` itself, not only from the ``__main__`` guard, so any
+    entry point (including the test runner that imports this module and calls
+    ``main``) gets the same guarantee.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+    os._exit(code)
+
+
 def main() -> int:
     args = sys.argv[1:]
     if args == ["--hold"]:
@@ -1514,9 +1578,14 @@ def main() -> int:
         return 1
 
     try:
-        return _run_proxy(args)
+        code = _run_proxy(args)
     finally:
         _remove_launcher_lease()
+    # The proxy left its daemon stdin reader blocked; finalising here would
+    # abort with 0xC0000005 and swallow `code` (B-019).  This is inside main()
+    # so every entry point gets it, then the `__main__` guard below keeps the
+    # plain `--hold` path on normal shutdown.
+    _exit_without_finalizing(code)
 
 
 if __name__ == "__main__":
