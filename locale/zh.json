@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH-MATLAB-Lazy-MCP",
-    "description": "面向 Windows 的 DSH 插件：内置官方 MathWorks MATLAB MCP Server 运行文件与扩展清单，首个真正需要 MATLAB 的 MCP 请求才按需启动共享 MATLAB，默认 5 分钟空闲回收、临时数据超过 128 MiB 时清理旧条目、不保留插件自身日志，并注册 18 个 MATLAB/Simulink 技能。"
+    "description": "面向 Windows 的纯 Node.js DSH 插件（零 Python 依赖）：内置官方 MathWorks MATLAB MCP Server 运行文件与扩展清单，通过薄 stdio bridge 与 Named Pipe 单例守护进程连接，首个真正需要 MATLAB 的 MCP 请求才按需启动共享 MATLAB，默认 120 秒空闲回收、临时数据超过 128 MiB 时清理旧条目、不保留插件自身日志，并注册 18 个 MATLAB/Simulink 技能。"
   }
 }

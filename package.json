@@ -1,8 +1,8 @@
 {
   "name": "dsh-matlab-lazy-mcp",
-  "version": "1.0.0-alpha.3",
+  "version": "1.0.0-alpha.4",
   "type": "module",
-  "description": "Windows-first self-contained DSH plugin that bundles the official MathWorks MATLAB MCP Server runtime and extension manifests, connects through a no-window, lazy-start shared MATLAB session with idle shutdown and bounded temporary data cleanup, keeps only bounded runtime state and short-lived server error logs with best-effort cleanup, and registers 18 MATLAB/Simulink skills.",
+  "description": "Windows-first self-contained DSH plugin built on pure TypeScript / Node.js (zero Python dependency) that bundles the official MathWorks MATLAB MCP Server runtime and extension manifests, connects through a thin stdio bridge and Named Pipe singleton daemon to a no-window, lazy-start shared MATLAB session with 120s idle shutdown and bounded temporary data cleanup, and registers 18 MATLAB/Simulink skills.",
   "license": "MIT",
   "author": "dsh-matlab-lazy-mcp contributors",
   "repository": {
@@ -22,7 +22,9 @@
     "agentic-toolkit",
     "windows",
     "offline",
-    "lazy-start"
+    "lazy-start",
+    "typescript",
+    "named-pipe"
   ],
   "os": [
     "win32"
@@ -30,15 +32,15 @@
   "engines": {
     "dsh": "^0.3.0-rc.4 || ^0.4.0-alpha.1"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./index.js",
+    ".": "./dist/index.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
-    "index.js",
-    "lib",
-    "launcher/matlab_mcp_launcher.py",
+    "dist",
     "launcher/matlab_mcp_shared_boot.m",
     "skills",
     "vendor",
@@ -50,6 +52,9 @@
     "LICENSE"
   ],
   "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "prepack": "npm run build",
     "pack:check": "npm pack --dry-run"
   },
   "dsh": {
@@ -64,6 +69,8 @@
     "@deepseek-ai/schemastery": ">=3.20.0 <4"
   },
   "devDependencies": {
-    "@deepseek-ai/schemastery": "^3.20.0"
+    "@deepseek-ai/schemastery": "^3.20.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }

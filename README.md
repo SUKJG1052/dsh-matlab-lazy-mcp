@@ -1,34 +1,39 @@
 # DSH-MATLAB-Lazy-MCP
 
-面向 Windows 的 DSH 插件：把 MathWorks 官方 MATLAB MCP Server 的运行文件、工具扩展清单和 18 个官方技能打包进一个 DSH 插件。MATLAB 不会随 DSH 启动：只有第一个真正需要 MATLAB 的 MCP 请求到来时才无窗口地冷启动一个共享 MATLAB 会话；空闲一段时间后回收，下次调用再冷启动。
+面向 Windows 的纯 TypeScript / Node.js DSH 插件（**零 Python 依赖**）：把 MathWorks 官方 MATLAB MCP Server 的运行文件、工具扩展清单和 18 个官方技能打包进一个 DSH 插件。MATLAB 不会随 DSH 启动：只有第一个真正需要 MATLAB 的 MCP 请求到来时才无窗口地冷启动一个共享 MATLAB 会话；空闲 120 秒后自动回收，下次调用再按需冷启动。
 
-> 本 README 中的行为均以当前仓库源码为依据。插件包名仍是 `dsh-matlab-lazy-mcp`，`cordis.patch.yml` 的行 id 不变；显示名与文档统一使用 **DSH-MATLAB-Lazy-MCP**。
+> 本 README 中的行为均以当前 `v1.0.0-alpha.4` 仓库源码为依据。插件包名仍是 `dsh-matlab-lazy-mcp`，`cordis.patch.yml` 的行 id 不变；显示名与文档统一使用 **DSH-MATLAB-Lazy-MCP**。
 
 ## 功能
 
+- **零 Python 依赖**：v2 以纯 TypeScript / Node.js 重构，直接复用 DSH 宿主的 Node.js 运行时（`process.execPath`），不再要求本机安装 Python 3 或排查 `WindowsApps` 商店别名。
 - **一个 MCP 服务器**：通过 DSH 的 `mcpManager` 注册名为 `matlab`（可配置）的 stdio 服务器，工具名形如 `mcp__matlab__*`。
-  - 官方 server 内置 5 个核心工具：`detect_matlab_toolboxes`、`check_matlab_code`、`evaluate_matlab_code`、`run_matlab_file`、`run_matlab_test_file`（工具清单来自上游 `matlab-mcp-server` README；本仓库离线测试只实际调用了其中部分）。
+  - 官方 server 内置 5 个核心工具：`detect_matlab_toolboxes`、`check_matlab_code`、`evaluate_matlab_code`、`run_matlab_file`、`run_matlab_test_file`。
   - 随包附带两份扩展清单：MATLAB 桌面控制 2 个工具（`read_matlab_desktop`、`control_matlab_desktop`，需要 R2025a+ 的 MATLAB 桌面）与 Simulink 9 个工具（`model_overview`、`model_read`、`model_edit` 等），共 16 个工具。
 - **18 个官方技能**：`matlab-core` 6 个 + `model-based-design-core` 12 个（Simulink/Stateflow 建模、仿真、需求、审查、文档等），在插件加载时注册为 DSH runtime skills，不再依赖 `~/.dsh/skills` 里的手工副本。
-- **懒启动**：加载插件只启动官方 `matlab-mcp-server.exe`，不启动 MATLAB。只有 `tools/call`、`resources/read`、`prompts/get`、`completion/complete` 这四类请求会触发 MATLAB 启动；`tools/list`、`initialize` 等照常立即响应。
-- **无窗口**：MATLAB 以 `-nodesktop -noDisplayDesktop -wait` 后台启动，launcher、holder、官方 server 与 MATLAB 子进程都带 `CREATE_NO_WINDOW`，不会弹出终端窗口。
-- **空闲回收**：默认 300 秒无 MATLAB 请求且无在途请求时停止 MATLAB；DSH 连接关闭时由最后一个连接回收。
-- **多连接共享**：同一 `dataDir` 下多个 DSH 会话共享一个 MATLAB 会话；会话切换时的跨进程锁只在启动、停止、清理这几个临界区持有，不会因为某个 DSH 连接长期打开就阻塞其他连接。
-- **临时数据清理**：`tmp/` 超过 128 MiB 时，只删除修改时间超过 6 小时的顶层条目；只在 MATLAB 启动前或确认 MATLAB 已退出后执行。
-- **不保留插件自身日志**：launcher/holder/MATLAB 的 stdout、stderr 全部丢弃；只有官方服务器无法关闭的 error 级短命日志目录 `mcp-error-logs/` 会在启动前和退出后尽力删除。
+- **薄 stdio bridge + Named Pipe 单例守护进程**：
+  - 每个 DSH 会话仅拉起一个极简的 `dist/bridge/stdio-bridge.js`（负责 stdin/stdout 与命名管道字节透传，无额外状态）。
+  - 同一 `dataDir` 对应唯一的 Windows Named Pipe 单例守护进程 `\\.\pipe\dsh-matlab-lazy-<hash>`（`dist/daemon/main.js`），集中管理 MCP 发现缓存、官方 `matlab-mcp-server.exe` 以及共享 MATLAB 进程。
+- **统一异步状态机与在途请求保护**：
+  - Daemon 内置统一异步状态机（`IDLE -> STARTING -> RUNNING -> STOPPING`），具备 single-flight 并发启动去重——多个请求同时触发冷启动时共享同一次启动过程，不会重复拉起 MATLAB。
+  - 精确追踪每个请求的在途状态（in-flight protection）：只要存在尚未返回响应的 MATLAB/Simulink 长耗时调用（即使超过 120 秒），空闲回收定时器绝不会中途杀死会话。
+  - 内置 200 条有界内存诊断环形缓冲区（diagnostic ring buffer），便于排查状态流转与异常而不落盘无界日志。
+- **OS 级瞬时断连回收**：基于 Windows Named Pipe 的连接关闭事件（`close`）实时感知 DSH 会话退出，彻底替代 v1 的 `.lease` 租约文件、2 秒轮询 watchdog、`msvcrt` 字节锁与 `tasklist.exe` 轮询；最后一个活跃客户端断开后即时触发回收流程。
+- **无窗口运行**：后台守护进程、官方 MCP server 与共享 MATLAB 全程以隐藏窗口模式启动（`windowsHide: true` / `-nodesktop -noDisplayDesktop`），不弹出终端窗口。
+- **空闲回收与临时数据清理**：默认 120 秒无 MATLAB 请求且无在途请求时停止 MATLAB；`tmp/` 超过 128 MiB 时，在 MATLAB 未运行或确认已退出后清理修改时间超过 6 小时的顶层条目。
 
 ## 环境要求
 
 | 项目 | 要求 |
 |---|---|
-| 操作系统 | Windows（`os: win32`；依赖 `CREATE_NO_WINDOW`、`taskkill`、`msvcrt` 锁） |
+| 操作系统 | Windows（`os: win32`；使用 Windows Named Pipe `\\.\pipe\...` 与无窗口进程控制） |
+| Node.js | 直接复用 DSH 宿主 Node.js 运行时（`process.execPath`）；开发构建与测试使用 Node 20+ |
 | MATLAB | **R2023a 或更高版本**。插件固定使用 `--matlab-session-mode=existing`，该模式从 R2023a 起支持 |
 | Simulink | Simulink 工具与 12 个 Simulink 技能需要 Simulink（官方要求 R2023a+）；MATLAB 技能本身不强制 |
 | MATLAB Add-Ons | `MATLAB MCP Server Toolbox`、`MATLAB Agentic Toolkit`（MATLAB Core Tools）、`Simulink Agentic Toolkit` |
-| Python | 3.x，供 launcher 运行；`WindowsApps` 下的商店别名与 0 字节文件会被忽略 |
 | DSH | `engines.dsh` 声明为 `^0.3.0-rc.4 \|\| ^0.4.0-alpha.1`，即 `>=0.3.0-rc.4 <0.4.0-0` 与 `>=0.4.0-alpha.1 <0.5.0-0` 两条相邻大版本线；0.5.0 起拒绝 |
 
-本机实际安装的 Add-On 目录名（boot 脚本按前缀匹配并选取最高版本，版本号不必一致）：
+常见 Add-On 目录名（boot 脚本按前缀匹配并选取最高版本，版本号不必一致）：
 
 - `MATLABMCPServerToolbox@0.5.0`（提供 `shareMATLABSession`）
 - `MATLABAgenticToolkit0x3AMATLABCoreTools@0.1.0`
@@ -38,11 +43,11 @@
 
 ## 安装
 
-插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)，当前预发布版本为 `v1.0.0-alpha.3`（适配 DSH 0.4.0-alpha.1，并修复 B-019 与 B-020）。
+插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)，当前预发布版本为 `v1.0.0-alpha.4`。
 
 ### 安装前确认
 
-- 已按[环境要求](#环境要求)装好 MATLAB R2023a+、Simulink 与三个 Add-On。MATLAB 不必加入 PATH，插件会按[探测顺序](#探测顺序)自动查找，也可以在配置里写 `matlabExe`。
+- 已按[环境要求](#环境要求)装好 MATLAB R2023a+、Simulink 与三个 Add-On。MATLAB 不必加入 PATH，插件会按[探测顺序](#探测顺序)自动查找，也可以在配置里写 `matlabExe`（例如 `C:\Program Files\MATLAB\R2025a\bin\matlab.exe`）。
 - profile 里没有其他占用 `matlab` 的插件或配置；如有，先看本节末尾的「与旧插件冲突」。
 
 ### 从 GitHub 安装
@@ -53,29 +58,29 @@
    - 指定 Release 标签的仓库地址（推荐，版本固定）：
 
    ```text
-   github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.3
+   github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.4
    ```
 
    - 或者直接填 Release 附件的下载链接：
 
    ```text
-   https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.3/dsh-matlab-lazy-mcp-1.0.0-alpha.3.tgz
+   https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.4/dsh-matlab-lazy-mcp-1.0.0-alpha.4.tgz
    ```
 
-不打开界面时，也可以用命令行安装（把 `YOUR_PROFILE` 换成你的 profile 名，例如 `desktop`）：
+也可以用命令行安装（把 `YOUR_PROFILE` 换成你的 profile 名，例如 `desktop`）：
 
 ```powershell
-dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.3
+dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.4
 ```
 
 ### 从本地源码目录安装（link）
 
-开发或本地调试时，可以把 profile 直接指向这份源码目录，改代码后无需重新打包：
+开发或本地调试时，可以把 profile 直接指向这份源码目录：
 
 ```json
 {
   "dependencies": {
-    "dsh-matlab-lazy-mcp": "link:C:/path/to/dsh-matlab-lazy-mcp"
+    "dsh-matlab-lazy-mcp": "link:C:/Users/<you>/dsh-matlab-lazy-mcp"
   },
   "dsh": {
     "profile": {
@@ -89,7 +94,7 @@ dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.
 
 **两个必须注意的差异**（与 GitHub 分发的 `.tgz` 相比）：
 
-1. **源码版需要运行时依赖**。源码的 `index.js` 会 `import '@deepseek-ai/schemastery'`，`lib/skills.js` 会 `import 'yaml'`。这些包来自仓库自己的 `node_modules/`，而该目录在 `.gitignore` 里——**重新 clone 或清理后必须先 `npm install`**，否则 link 安装会因找不到这两个包而加载失败。
+1. **源码版需要先安装依赖并编译 TypeScript**。`package.json` 的入口指向 `./dist/index.js`，且 `dist/` 与 `node_modules/` 均在 `.gitignore` 中——**重新 clone 或修改 `src/` 后必须执行 `npm install` 和 `npm run build`**，否则 link 安装会因缺少编译产物或依赖而加载失败。
 2. **patch 行的 `id` 与 `name` 必须与包名一致**。包名是 `dsh-matlab-lazy-mcp`（不是旧的自包含包名 `@local/dsh-matlab-lazy-mcp-standalone`）。若在 `cordis.patch.yml` 里用旧 `id` / `name` 覆盖配置，该 patch 会匹配不到行而被静默跳过，你改的 `workspace` / `dataDir` 就不会生效。
 
 ### 安装后检查
@@ -99,37 +104,35 @@ dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.
 - 工具列表中出现 16 个 `mcp__matlab__*` 工具；
 - 技能列表中出现 18 个技能（如 `matlab-review-code`、`simulink-build-model`、`stateflow-apply-layout`）。
 
-此时 MATLAB 还没有启动。第一次调用需要 MATLAB 的工具时，它才会无窗口地在后台启动；空闲 300 秒后自动退出。
+此时 MATLAB 还没有启动。第一次调用需要 MATLAB 的工具时，它才会无窗口地在后台启动；空闲 120 秒且无在途请求后自动退出。
 
 ### 与旧插件冲突
 
 默认 `serverName: matlab`。如果 profile 里已有其他插件或配置注册了 `matlab`（例如旧的自包含包 `@local/dsh-matlab-lazy-mcp-standalone`，或手工添加的 `mcp-server-matlab` 行），DSH 会在加载时报冲突。先停用旧插件，或把本插件的 `serverName` 改成唯一名字（工具前缀随之变为 `mcp__<serverName>__*`）。
 
-从旧的自包含包迁到本包时，包名会由 `@local/dsh-matlab-lazy-mcp-standalone` 变为 `dsh-matlab-lazy-mcp`；`package.json` 的 `dependencies`、`dsh.profile.bundles` 以及 `cordis.patch.yml` 里对应的 `id` / `name` 三处都要同步改，否则旧的 patch 覆盖会失效。
+从 v1 升级到 v2 时，不再需要配置 `pythonPath`（v2 已移除该配置项与 Python 依赖）。
 
 ## 配置
 
-插件通过 `index.js` 导出 `Config`（schemastery schema），DSH 设置页可据此渲染表单。全部 10 个键：
+插件通过 `dist/index.js` 导出 `Config`（schemastery schema），DSH 设置页可据此渲染表单，并在加载阶段完成前置校验。全部 **9 个键**：
 
-| 键 | 默认值 | 说明 |
+| 键 | 默认值 | 说明与前置校验 |
 |---|---|---|
-| `serverName` | `matlab` | MCP 服务器名与工具命名空间；须匹配 `[A-Za-z0-9_-]{1,32}`，且不能与其他已配置/已注册服务器重名 |
-| `idleTimeoutSeconds` | `300` | 空闲回收秒数，非负数；`0` 禁用空闲回收 |
+| `serverName` | `matlab` | MCP 服务器名与工具命名空间；前置校验匹配正则 `^[A-Za-z0-9_-]{1,32}$`，且不能与其他已配置/已注册服务器重名 |
+| `idleTimeoutSeconds` | `120` | 空闲回收秒数，非负数；`0` 禁用空闲回收 |
 | `tmpMaxSizeMiB` | `128` | `tmp/` 清理阈值（MiB），非负数；`0` 禁用清理 |
-| `toolCallTimeoutMs` | `600000` | 传给 DSH MCP 客户端的单次工具调用超时（毫秒，正整数） |
-| `startupTimeoutMs` | `180000` | 传给 DSH MCP 客户端的启动超时（毫秒，正整数） |
-| `pythonPath` | 自动探测 | 运行 launcher 的 `python.exe` |
+| `toolCallTimeoutMs` | `600000` | 传给 DSH MCP 客户端的单次工具调用超时（毫秒）；前置校验为正整数且 `<= 2147483647` |
+| `startupTimeoutMs` | `180000` | 传给 DSH MCP 客户端的启动超时（毫秒）；前置校验为正整数且 `<= 2147483647` |
 | `matlabExe` | 自动探测 | `matlab.exe` 完整路径；缺失时插件仍能加载，首次工具调用返回可操作的 `matlab-missing` 错误 |
 | `workspace` | 用户主目录 | MATLAB 的初始工作目录与子进程 cwd；只创建、不删除 |
-| `dataDir` | `%DSH_HOME%\matlab-lazy-mcp`（`DSH_HOME` 未设时为 `~\.dsh\matlab-lazy-mcp`） | 可变运行数据目录；必须是专用目录，不能是盘符/共享根、用户主目录、Windows 目录或 `DSH_HOME` 本身 |
+| `dataDir` | `%DSH_HOME%\matlab-lazy-mcp`（`DSH_HOME` 未设时为 `~\.dsh\matlab-lazy-mcp`） | 可变运行数据目录；前置校验禁止设为盘符/共享根、用户主目录、Windows 目录、`DSH_HOME` 或插件安装目录本身（`dataDir !== packageDir`），且 `<dataDir>\mcp-error-logs` 总长度不得超过 **80 字符**（Windows `AF_UNIX` watchdog socket 路径上限） |
 | `artifactsDir` | 内置 `vendor/matlab-agentic-toolkits/v1` | 官方 server 与扩展清单所在目录；仅排查问题时覆盖 |
 
 相对路径按插件包目录解析；`~` 与 `~/...` 展开为用户主目录。
 
 ### 探测顺序
 
-- **Python**：`config.pythonPath` / 环境变量 `MATLAB_LAZY_PYTHON` → `py -3` 启动器报告的 `sys.executable` → `%LOCALAPPDATA%\Programs\Python\Python3*`（版本降序）→ `PATH` 上的 `python3.exe` → `PATH` 上的 `python.exe`。全部失败时加载插件直接报错，错误里列出尝试过的来源。
-- **MATLAB**：`config.matlabExe` → `MATLAB_MCP_MATLAB_EXE` → `MATLAB_LAZY_MATLAB_EXE` → `MATLAB_ROOT\bin\matlab.exe` → `PATH` 上的 `matlab.exe`。找不到时不在加载阶段报错，而是在首次工具调用时返回 `matlab-missing` 错误并提示如何设置。
+- **MATLAB**：`config.matlabExe` → `MATLAB_MCP_MATLAB_EXE` → `MATLAB_LAZY_MATLAB_EXE` → `MATLAB_ROOT\bin\matlab.exe` → `PATH` 上的 `matlab.exe`。找不到时不在加载阶段报错，而是在首次需要 MATLAB 的工具调用时返回可操作的错误并提示如何设置（例如 `C:\Program Files\MATLAB\R2025a\bin\matlab.exe`）。
 - 其他可用环境变量：`MATLAB_LAZY_WORKSPACE`、`MATLAB_LAZY_DATA_DIR`、`MATLAB_LAZY_ARTIFACTS_DIR`、`MATLAB_LAZY_SERVER_EXE`、`DSH_HOME`。`MATLAB_LAZY_SERVER_EXE` 指向的必须是官方 server 可执行文件。
 
 ### 配置示例
@@ -142,67 +145,74 @@ dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.
       name: 'dsh-matlab-lazy-mcp'
       config:
         serverName: matlab
-        idleTimeoutSeconds: 300
+        idleTimeoutSeconds: 120
         tmpMaxSizeMiB: 128
 ```
 
-按需追加 `matlabExe`、`pythonPath`、`workspace`、`dataDir`、`toolCallTimeoutMs` 等键即可。
+按需追加 `matlabExe`、`workspace`、`dataDir`、`toolCallTimeoutMs`、`startupTimeoutMs` 等键即可。
 
 ## 运行机制
 
+```text
+DSH 会话 A ──stdio──▶ node dist/bridge/stdio-bridge.js ──┐
+                                                         ├─ Windows Named Pipe
+DSH 会话 B ──stdio──▶ node dist/bridge/stdio-bridge.js ──┘  (\\.\pipe\dsh-matlab-lazy-<hash>)
+                                                            │
+                                                            ▼
+                                           node dist/daemon/main.js (单例守护进程)
+                                             ├─ 发现缓存命中: initialize / tools/list / resources/list …
+                                             ├─ 统一异步状态机: IDLE -> STARTING -> RUNNING -> STOPPING
+                                             ├─ stdio ──▶ matlab-mcp-server.exe (官方 MCP server)
+                                             │               └─ 连接 MATLAB 共享会话（本机 TCP）
+                                             └─ (首个需要 MATLAB 的请求，single-flight)
+                                                   └─▶ matlab.exe -nodesktop -noDisplayDesktop -wait
+                                                         -r run('<dataDir>/boot/matlab_mcp_shared_boot.m')
 ```
-DSH  ──stdio──▶  python launcher (stdio 代理, 每连接一个)
-                    │
-                    ├─stdio──▶ matlab-mcp-server.exe  (官方 MCP server)
-                    │             └─ 连接 MATLAB 的共享会话（TCP，本机）
-                    └─(首个 MATLAB 请求)─▶ holder (--hold, 脱离进程)
-                                              └─▶ matlab.exe -nodesktop -noDisplayDesktop -wait -r run('<dataDir>/boot/matlab_mcp_shared_boot.m')
-```
 
-1. 插件加载时 `lib/runtime.js` 解析路径、创建 `dataDir` 下的目录（`boot/`、`state/`、`tmp/` 等），把 python launcher 注册给 DSH。
-2. launcher 启动官方 server，参数包括 `--matlab-session-mode=existing`、`--initialize-matlab-on-startup=false`、两份 `--extension-file`、`--disable-telemetry=true`、`--log-folder=<dataDir>/mcp-error-logs`、`--log-level=error`，并把 `TEMP`/`TMP` 指向 `dataDir/tmp`。
-3. 首个需要 MATLAB 的请求到来时，launcher 先看共享会话是否已健康（`sessionDetails.json` 中的 PID 存活且端口可连）。不健康则拉起 holder；holder 把 `matlab_mcp_shared_boot.m` 暂存到 `dataDir/boot/` 后启动 MATLAB，boot 调用 `shareMATLABSession()`，并写 `state/shared_matlab.ready`、`boot_status.txt`、`pid.json`、`holder.json`。
-4. 后续 MATLAB 请求复用同一会话。MCP 报文按字节原样转发，只有带 `id` 的响应才清除“在途”标记；`notifications/cancelled` 会解除对应在途请求对空闲回收的阻塞。
-5. 官方 `mcp-error-logs/` 在 server 启动前与退出后删除；MATLAB 停止后按阈值清理 `tmp/`；最后删除本轮状态文件。
-
-### 多连接与回收
-
-同一个 `dataDir` 可以同时服务多个 DSH 会话：每个会话有自己的 launcher 进程，但共用同一个 MATLAB 会话。
-
-- **互不阻塞**：跨进程锁只在启动前清理、启动、停止、退出回收这几个短暂时刻持有，不随连接长期占用。后到的 DSH 会话可以直接完成 MCP 握手，并在需要时自行启动或复用 MATLAB；如果已有会话正在启动 MATLAB，新会话等待它就绪，不会重复启动第二份。
-- **有人在用就不停**：每个连接在 `state/launchers/<pid>.lease` 留下活动记录，发出 MATLAB 请求或收到响应时刷新。某个连接空闲满 `idleTimeoutSeconds` 时，只要还有其他连接在空闲窗口内用过 MATLAB，就只是顺延自己的空闲计时，不停止共享会话。
-- **最后一个离开才回收**：连接关闭时先注销自己的活动记录。还有别的连接在线就不停 MATLAB，避免关掉别人正在用的 workspace；最后一个连接关闭时才停止 MATLAB，与谁最先启动无关。
-- **异常退出也能回收**：holder 进程已不存在但 MATLAB 仍存活时（例如 DSH 被强制结束），下一次空闲回收或退出回收会结束该 MATLAB 进程并清理状态文件；新会话启动时若发现上一代 holder 仍存活，会先结束它再启动。
-- **共享 workspace 的代价**：所有连接操作同一个 MATLAB workspace，一个连接里的变量修改、`clear` 或崩溃会影响其他连接。需要隔离时，请用不同的 `dataDir` 与 `serverName` 再配一份。
+1. **前置解析与注册**：插件加载时 `dist/index.js` 调用 `resolveRuntime()` 完成配置与路径前置校验（包括 `serverName` 正则、超时正整数上限、`dataDir !== packageDir`、`<dataDir>\mcp-error-logs` 80 字符上限），计算基于规范化 `dataDir` 的确定性命名管道路径 `\\.\pipe\dsh-matlab-lazy-<hash>`，随后通过 DSH 自身的 `process.execPath` 将 `dist/bridge/stdio-bridge.js` 注册为 stdio MCP 服务器。
+2. **薄桥接与按需拉起单例 Daemon**：DSH 启动 `stdio-bridge.js` 后，bridge 尝试连接 `\\.\pipe\dsh-matlab-lazy-<hash>`；若守护进程尚未运行，以脱离进程（`detached: true, windowsHide: true`）方式拉起 `dist/daemon/main.js` 并等待管道就绪。多个 DSH 会话并发连接同一管道，由 OS 保证命名管道监听唯一性。
+3. **发现缓存与懒加载**：守护进程维护发现缓存（指纹由官方 server 与两份 extension 清单元数据组成）。缓存命中时直接回答 `initialize`、`tools/list` 等元数据请求，**不启动官方 MCP server 也不启动 MATLAB**。
+4. **统一状态机与 Single-Flight 启动**：首个真正需要 MATLAB 的请求（如 `tools/call`、`resources/read`、`prompts/get`、`completion/complete`）驱动状态机进入 `STARTING`：拉起官方 `matlab-mcp-server.exe`（传入 `--matlab-session-mode=existing`、`--initialize-matlab-on-startup=false`、`--disable-telemetry=true`、`--log-folder=<dataDir>/mcp-error-logs`、`--log-level=error`）与无窗口 MATLAB（运行暂存到 `<dataDir>/boot/matlab_mcp_shared_boot.m` 的引导脚本调用 `shareMATLABSession()`）。并发到达的请求共享同一个启动 Promise（single-flight），就绪后统一转入 `RUNNING`。
+5. **在途请求保护与空闲回收**：守护进程记录每个客户端的在途请求集合，并处理 `notifications/cancelled`。只要仍有在途请求（例如持续数分钟的 Simulink 仿真或代码生成，超过 120 秒），空闲回收定时器不会中止 MATLAB；全部在途请求完成后才重新计时，空闲满 `idleTimeoutSeconds`（默认 120 秒）后进入 `STOPPING` 停止共享 MATLAB 与官方 server，回到 `IDLE`。
+6. **OS 级瞬时断连回收**：每个客户端对应一条独立的 Named Pipe 连接。客户端正常退出或 DSH 被异常终止时，Windows 内核立即关闭该管道句柄并触发 `close` 事件；一旦所有客户端连接均已断开，守护进程立即回收共享 MATLAB、官方 server 与状态文件，无需 `.lease` 租约文件、2 秒轮询 watchdog、`msvcrt` 字节锁或 `tasklist.exe` 轮询。
+7. **共享 workspace 说明**：同一 `dataDir` 下的所有 DSH 会话共享同一个 MATLAB workspace，一个会话中的变量修改、`clear` 或崩溃会影响其他会话。需要工作区隔离时，请使用不同的 `dataDir` 与 `serverName` 分别配置。
 
 ## 运行数据与日志
 
-插件自身不写持久日志。`dataDir` 下都是有限、有界的数据：
+插件自身不写持久化日志文件，仅在 Daemon 内存中保留 200 条有界诊断环形缓冲区。`dataDir` 下均为有限、有界的数据：
 
-- `plugin-status.json`：插件每次加载时覆盖写入的诊断信息（`serverName`、是否找到 MATLAB、技能数量与名称、`skillsDir`、`dataDir`、`updatedAt`）。
+- `plugin-status.json`：插件每次加载时覆盖写入的诊断摘要（`serverName`、`matlabExeFound`、`pipeName`、`skillsCount`、`skillNames`、`skillsDir`、`dataDir`、`updatedAt`）。
 - `state/`：
-  - 本轮状态（尽力删除，被占用或进程异常退出时可能残留，下次启动前清扫）：`shared_matlab.ready`、`shared_matlab.stop`、`shared_matlab.pid.json`、`shared_matlab.holder.json`、`shared_matlab.boot_status.txt`（每轮首写截断，只记 `BOOTING` → `SHARE_OK`/`SHARE_ERROR`）。
-  - 设计内保留：`shared_matlab.cleanup.txt`（清理状态，单行有界 JSON，覆盖写、不追加、≤1 KiB，记录 `matlab-running`、`stop-timeout`、`orphan-stopped`、`stop-busy` 等原因）、`shared_matlab.gen`（会话代次整数）、`shared_matlab.launcher.lock`（1 字节 NUL 占位，`msvcrt` 字节锁随进程退出由系统释放）。
-  - `launchers/<pid>.lease`：每个存活 launcher 连接的租约；退出时删除，死进程的租约在下次扫描时清除。
-- `mcp-error-logs/`：官方 MATLAB MCP Server 的 error 级短命日志目录。该文件日志由官方 server 写入、插件无法关闭；launcher 在启动前与退出后尽力删除（带重试）。Windows 上被占用的文件可能暂时删不掉，属于尽力而为。
-- `tmp/`：官方 server 与 MATLAB 的临时数据。超过 `tmpMaxSizeMiB`（默认 128 MiB）时仅在 MATLAB 未运行或已确认退出后清理，且只删修改时间超过 6 小时的顶层条目；较新的条目保留，`0` 禁用。
+  - 发现缓存文件（缓存 `initialize` / `tools/list` 等响应；损坏或指纹变化时自动忽略并重建）。
+  - 本轮 MATLAB 引导状态文件（如 `shared_matlab.ready`、`shared_matlab.pid.json`、`shared_matlab.boot_status.txt` 等，退出回收时尽力清理）。
+- `mcp-error-logs/`：官方 MATLAB MCP Server 的 error 级短命日志目录（路径长度受前置校验约束在 80 字符以内），启动前与退出后尽力删除。
+- `tmp/`：官方 server 与 MATLAB 的临时数据。超过 `tmpMaxSizeMiB`（默认 128 MiB）时仅在 MATLAB 未运行或确认已退出后清理修改时间超过 6 小时的顶层条目；`0` 禁用。
 - `boot/`：运行时暂存的引导脚本副本 `matlab_mcp_shared_boot.m`（单文件、覆盖更新）。
 
-## 打包与验证
+## 构建、测试与打包验证
 
 ```powershell
-npm run pack:check                                   # npm pack --dry-run
-npm pack --pack-destination dist                     # 生成 dist/dsh-matlab-lazy-mcp-<version>.tgz
-node --test test/                                    # Node 契约测试（38 项）
-python -m unittest discover -s test -p "test_*.py"   # Python launcher 测试（34 项）
+npm run typecheck                     # TypeScript 静态类型检查（tsc --noEmit）
+npm run build                         # 编译 src/ 到 dist/
+node --test test/                     # 运行契约、单元与 Named Pipe 并发/回归集成测试（离线 Mock）
+npm run pack:check                    # 校验 npm 打包白名单（npm pack --dry-run）
+npm pack --pack-destination dist      # 生成 dist/dsh-matlab-lazy-mcp-<version>.tgz
 ```
 
-测试全部离线，使用桩 MATLAB 与桩 MCP server，不启动真实 MATLAB；`test/smoke-launcher.mjs` 是可选的真实 MATLAB 冒烟脚本，默认不随 unittest 运行。打包后的文件清单由 `package.json` 的 `files` 控制：`index.js`、`lib/`、`launcher/` 两个文件、`skills/`（18 个）、`vendor/`（Windows 运行子集）、`cordis.patch.yml`、`locale/*.json`、`icon.svg`、`README.md`、`THIRD_PARTY_NOTICES.md`、`LICENSE`。
+自动化测试全部离线运行，使用 Mock 桩进程验证状态机、协议帧解析、配置校验、Named Pipe 多客户端并发与异常断连回收，不启动真实 MATLAB；`test/smoke-launcher.mjs` 为可选的真实 MATLAB 冒烟脚本。
+
+GitHub Actions 工作流（`.github/workflows/check.yml`）在 `windows-latest` + Node 20 上自动执行两个 Job：
+
+1. `typecheck-and-test`：`npm ci` → `npm run typecheck` → `npm run build` → `node --test test/`。
+2. `release-contents`：构建并校验 `package.json` 元数据、`npm pack --dry-run --json` 打包白名单（强制包含 `dist/index.js`、`dist/bridge/stdio-bridge.js`、`dist/daemon/main.js`、`launcher/matlab_mcp_shared_boot.m` 与官方 server 二进制，禁止打包 `test/` 及任何 `.py` 文件）以及私有路径扫描。
+
+打包后的文件清单由 `package.json` 的 `files` 白名单控制：`dist/`、`launcher/matlab_mcp_shared_boot.m`、`skills/`（18 个）、`vendor/`（Windows 运行子集）、`cordis.patch.yml`、`locale/*.json`、`icon.svg`、`README.md`、`THIRD_PARTY_NOTICES.md`、`LICENSE`。
 
 ## 依赖
 
 - `yaml`（`^2.9.1`，ISC）：解析技能 frontmatter；在 `dependencies` 中，安装插件时作为独立 npm 包获取，不随 tgz 打包。
-- `@deepseek-ai/schemastery`（`>=3.20.0 <4`）：`Config` schema 运行时；在 `peerDependencies` 中，由 DSH profile 提供，不随 tgz 打包；仓库内 `devDependencies` 的 `^3.20.0` 仅用于本地测试解析。
+- `@deepseek-ai/schemastery`（`>=3.20.0 <4`）：`Config` schema 运行时；在 `peerDependencies` 中，由 DSH profile 提供，不随 tgz 打包；仓库内 `devDependencies` 的 `^3.20.0` 仅用于本地类型检查与测试解析。
+- `typescript`、`@types/node`：仅在 `devDependencies` 中用于编译与类型检查，不随运行时分发。
 
 在 DSH 0.4.0-alpha.1 的源码中核对过：`mcpManager.register()` 与 `skills.register()` 都会把注册绑定到调用方插件的 fiber，插件卸载或 HMR 重载时自动撤销，不需要在 `apply` 里额外返回清理函数。
 

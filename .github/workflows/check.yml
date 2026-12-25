@@ -10,6 +10,31 @@ permissions:
   contents: read
 
 jobs:
+  typecheck-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Run automated tests (if present)
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath test) {
+            $testFiles = Get-ChildItem -Path test -Filter '*.test.mjs' | ForEach-Object { $_.FullName }
+            if ($testFiles.Count -gt 0) {
+              node --test @testFiles
+              exit $LASTEXITCODE
+            }
+          }
+          Write-Output 'No local test/*.test.mjs in repository checkout; skipping offline test run.'
+
   release-contents:
     runs-on: windows-latest
     steps:
@@ -17,6 +42,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
+      - name: Install dependencies
+        run: npm ci
+      - name: Build package
+        run: npm run build
       - name: Validate public metadata
         shell: pwsh
         run: |
@@ -55,7 +84,9 @@ jobs:
             'README.md',
             'THIRD_PARTY_NOTICES.md',
             'cordis.patch.yml',
-            'launcher/matlab_mcp_launcher.py',
+            'dist/index.js',
+            'dist/bridge/stdio-bridge.js',
+            'dist/daemon/main.js',
             'launcher/matlab_mcp_shared_boot.m',
             'vendor/matlab-agentic-toolkits/v1/bin/matlab-mcp-server.exe'
           )
@@ -65,10 +96,12 @@ jobs:
           $forbidden = @($paths | Where-Object {
             $_ -match '^(test|tests|upstream|\.runtime|\.github)/' -or
             $_ -match '(^|/)[^/]*\.(test|spec)\.[^/]+$' -or
+            $_ -eq 'launcher/matlab_mcp_launcher.py' -or
+            $_ -match '\.py$' -or
             $_ -match '__pycache__' -or
             $_ -match '\.pyc$'
           })
-          if ($forbidden.Count -gt 0) { throw "Local-only files would be packed: $($forbidden -join ', ')" }
+          if ($forbidden.Count -gt 0) { throw "Local-only or forbidden files would be packed: $($forbidden -join ', ')" }
           "Package OK: $($entry.name)@$($entry.version), $($entry.entryCount) files, $($entry.size) bytes"
       - name: Check for private paths
         shell: pwsh

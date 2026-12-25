@@ -34,7 +34,7 @@ end
 statusId = fopen(statusFile, 'w');
 if statusId ~= -1
     fprintf(statusId, 'BOOTING pid=%d time=%s\n', ...
-        feature('getpid'), datestr(now, 'yyyy-mm-ddTHH:MM:SS'));
+        feature('getpid'), char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')));
     fclose(statusId);
 end
 
@@ -117,7 +117,7 @@ end
 readyId = fopen(readyFile, 'w');
 if readyId ~= -1
     fprintf(readyId, 'READY pid=%d gen=%d time=%s mode=nodesktop\n', ...
-        feature('getpid'), genValue, datestr(now, 'yyyy-mm-ddTHH:MM:SS'));
+        feature('getpid'), genValue, char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')));
     fclose(readyId);
 end
 

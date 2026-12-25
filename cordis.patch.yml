@@ -5,5 +5,5 @@
       name: 'dsh-matlab-lazy-mcp'
       config:
         serverName: matlab
-        idleTimeoutSeconds: 300
+        idleTimeoutSeconds: 120
         tmpMaxSizeMiB: 128

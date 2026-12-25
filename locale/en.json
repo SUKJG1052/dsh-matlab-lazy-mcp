@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH-MATLAB-Lazy-MCP",
-    "description": "Windows-first DSH plugin that bundles the official MathWorks MATLAB MCP Server runtime and extension manifests, lazily starts a shared MATLAB session on the first MCP request that really needs MATLAB, shuts it down after 5 minutes idle, clears old temporary entries above 128 MiB, keeps no plugin logs of its own, and registers 18 MATLAB and Simulink skills."
+    "description": "Windows-first pure Node.js DSH plugin (zero Python dependency) that bundles the official MathWorks MATLAB MCP Server runtime and extension manifests, connects via a thin stdio bridge and Named Pipe singleton daemon, lazily starts a shared MATLAB session on the first MCP request that really needs MATLAB, shuts it down after 2 minutes (120s) idle, clears old temporary entries above 128 MiB, keeps no plugin logs of its own, and registers 18 MATLAB and Simulink skills."
   }
 }
