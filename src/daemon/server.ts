@@ -52,6 +52,16 @@ interface ClientSession {
   pendingLocalTasks: number
 }
 
+function extractResultProtocol(result: unknown): string | undefined {
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    const version = (result as Record<string, unknown>).protocolVersion
+    if (typeof version === 'string' && version.trim() !== '') {
+      return version.trim()
+    }
+  }
+  return undefined
+}
+
 interface PendingRequest {
   upstreamId: number
   sessionId: string
@@ -61,6 +71,7 @@ interface PendingRequest {
   method: string
   isMatlabMethod: boolean
   protocol?: string
+  requestedProtocol?: string
   paramsKey?: string
 }
 
@@ -194,6 +205,10 @@ export class DaemonServer {
         this.lastInitProtocol = protocol
         this.lastInitResult = result
         this.cache.put({ method: 'initialize', protocol, paramsKey: '{}', result })
+        const requested = extractResultProtocol(this.lastInitParams)
+        if (requested && requested !== protocol) {
+          this.cache.put({ method: 'initialize', protocol: requested, paramsKey: '{}', result })
+        }
       },
       onDiagnostic: (event, detail) => this.diagnostics.info(event, detail),
     })
@@ -554,6 +569,11 @@ export class DaemonServer {
       if (!this.officialServer.isRunning) {
         const cached = this.cache.find('initialize', protocol ? { protocol } : {})
         if (cached) {
+          const resolvedProtocol = extractResultProtocol(cached.result) ?? protocol ?? this.lastInitProtocol
+          if (resolvedProtocol) {
+            session.lastInitProtocol = resolvedProtocol
+            this.lastInitProtocol = resolvedProtocol
+          }
           this.lastInitResult = cached.result
           this.sendJsonToSession(session, {
             jsonrpc: '2.0',
@@ -566,10 +586,19 @@ export class DaemonServer {
       }
 
       if (this.officialServer.isRunning && this.officialServer.isInitialized) {
+        const initResult = this.getCachedOrSynthesizedInitResult(protocol)
+        const resolvedProtocol = extractResultProtocol(initResult) ?? protocol ?? this.lastInitProtocol
+        if (resolvedProtocol) {
+          session.lastInitProtocol = resolvedProtocol
+          this.lastInitProtocol = resolvedProtocol
+        }
+        if (protocol && resolvedProtocol && protocol !== resolvedProtocol) {
+          this.cache.put({ method: 'initialize', protocol, paramsKey: '{}', result: initResult })
+        }
         this.sendJsonToSession(session, {
           jsonrpc: '2.0',
           id: originalId,
-          result: this.getCachedOrSynthesizedInitResult(protocol),
+          result: initResult,
         })
         this.maybeEndHalfClosedSession(session)
         return
@@ -584,21 +613,30 @@ export class DaemonServer {
           session.pendingLocalTasks -= 1
           if (!this.sessions.has(session.id)) return
           if (this.officialServer.isInitialized) {
+            const initResult = this.getCachedOrSynthesizedInitResult(protocol)
+            const resolvedProtocol = extractResultProtocol(initResult) ?? protocol ?? this.lastInitProtocol
+            if (resolvedProtocol) {
+              session.lastInitProtocol = resolvedProtocol
+              this.lastInitProtocol = resolvedProtocol
+            }
+            if (protocol && resolvedProtocol && protocol !== resolvedProtocol) {
+              this.cache.put({ method: 'initialize', protocol, paramsKey: '{}', result: initResult })
+            }
             this.sendJsonToSession(session, {
               jsonrpc: '2.0',
               id: originalId,
-              result: this.getCachedOrSynthesizedInitResult(protocol),
+              result: initResult,
             })
             this.maybeEndHalfClosedSession(session)
           } else {
-            this.forwardToOfficialServer(session, meta, rawLine, protocol, '{}')
+            this.forwardToOfficialServer(session, meta, rawLine, protocol, '{}', protocol)
           }
         })
         return
       }
 
       this.acquireDirectInitLock()
-      this.forwardToOfficialServer(session, meta, rawLine, protocol, '{}')
+      this.forwardToOfficialServer(session, meta, rawLine, protocol, '{}', protocol)
       return
     }
 
@@ -632,6 +670,7 @@ export class DaemonServer {
     rawLine: Buffer,
     protocol?: string,
     paramsKey?: string,
+    requestedProtocol?: string,
   ): void {
     const method = meta.method!
     const originalId = meta.id!
@@ -649,6 +688,7 @@ export class DaemonServer {
       method,
       isMatlabMethod,
       ...(protocol !== undefined ? { protocol } : {}),
+      ...(requestedProtocol !== undefined ? { requestedProtocol } : {}),
       ...(paramsKey !== undefined ? { paramsKey } : {}),
     }
 
@@ -693,10 +733,20 @@ export class DaemonServer {
       if (pending.method === 'initialize' && this.officialServer.isInitialized) {
         this.finishPending(pending.upstreamId)
         this.releaseDirectInitLock()
+        const initResult = this.getCachedOrSynthesizedInitResult(pending.protocol)
+        const resolvedProtocol = extractResultProtocol(initResult) ?? pending.protocol ?? this.lastInitProtocol
+        if (resolvedProtocol) {
+          session.lastInitProtocol = resolvedProtocol
+          this.lastInitProtocol = resolvedProtocol
+        }
+        const reqProtocol = pending.requestedProtocol ?? pending.protocol
+        if (reqProtocol && resolvedProtocol && reqProtocol !== resolvedProtocol) {
+          this.cache.put({ method: 'initialize', protocol: reqProtocol, paramsKey: '{}', result: initResult })
+        }
         this.sendJsonToSession(session, {
           jsonrpc: '2.0',
           id: pending.originalId,
-          result: this.getCachedOrSynthesizedInitResult(pending.protocol),
+          result: initResult,
         })
         this.maybeEndHalfClosedSession(session)
         return
@@ -770,19 +820,30 @@ export class DaemonServer {
           if (pending.method === 'initialize') {
             this.officialServer.markInitialized()
             const resolvedProtocol =
-              result
-              && typeof result === 'object'
-              && typeof (result as Record<string, unknown>).protocolVersion === 'string'
-                ? ((result as Record<string, unknown>).protocolVersion as string)
-                : pending.protocol ?? this.lastInitProtocol ?? '2024-11-05'
+              extractResultProtocol(result)
+              ?? pending.protocol
+              ?? this.lastInitProtocol
+              ?? '2024-11-05'
             this.lastInitProtocol = resolvedProtocol
             this.lastInitResult = result
+            const originatingSession = this.sessions.get(pending.sessionId)
+            if (originatingSession) {
+              originatingSession.lastInitProtocol = resolvedProtocol
+            }
             this.cache.put({
               method: 'initialize',
               protocol: resolvedProtocol,
               paramsKey: '{}',
               result,
             })
+            if (pending.requestedProtocol && pending.requestedProtocol !== resolvedProtocol) {
+              this.cache.put({
+                method: 'initialize',
+                protocol: pending.requestedProtocol,
+                paramsKey: '{}',
+                result,
+              })
+            }
             this.releaseDirectInitLock()
           } else {
             this.cache.put({

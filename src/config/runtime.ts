@@ -361,10 +361,12 @@ export function resolveRuntime({
     '--log-level=error',
   ]
 
+  const electronRunAsNode = envPath(env, 'ELECTRON_RUN_AS_NODE')
   const childEnv: Record<string, string> = {
     TEMP: tmpDir,
     TMP: tmpDir,
     WINDIR: envPath(env, 'WINDIR') ?? envPath(env, 'windir') ?? envPath(env, 'SystemRoot') ?? 'C:\\Windows',
+    ...(electronRunAsNode ? { ELECTRON_RUN_AS_NODE: electronRunAsNode } : {}),
     MATLAB_LAZY_DATA_DIR: dataDir,
     MATLAB_LAZY_ARTIFACTS_DIR: artifactsDir,
     MATLAB_LAZY_SERVER_EXE: serverExe,

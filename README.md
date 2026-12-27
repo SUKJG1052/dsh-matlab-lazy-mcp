@@ -2,7 +2,7 @@
 
 面向 Windows 的纯 TypeScript / Node.js DSH 插件（**零 Python 依赖**）：把 MathWorks 官方 MATLAB MCP Server 的运行文件、工具扩展清单和 18 个官方技能打包进一个 DSH 插件。MATLAB 不会随 DSH 启动：只有第一个真正需要 MATLAB 的 MCP 请求到来时才无窗口地冷启动一个共享 MATLAB 会话；空闲 120 秒后自动回收，下次调用再按需冷启动。
 
-> 本 README 中的行为均以当前 `v1.0.0-alpha.4` 仓库源码为依据。插件包名仍是 `dsh-matlab-lazy-mcp`，`cordis.patch.yml` 的行 id 不变；显示名与文档统一使用 **DSH-MATLAB-Lazy-MCP**。
+> 本 README 中的行为均以当前 `v1.0.0-alpha.5` 仓库源码为依据。插件包名仍是 `dsh-matlab-lazy-mcp`，`cordis.patch.yml` 的行 id 不变；显示名与文档统一使用 **DSH-MATLAB-Lazy-MCP**。
 
 ## 功能
 
@@ -26,7 +26,7 @@
 
 | 项目 | 要求 |
 |---|---|
-| 操作系统 | Windows（`os: win32`；使用 Windows Named Pipe `\\.\pipe\...` 与无窗口进程控制） |
+| 操作系统 | Windows（`os: win32`，`dsh.bundle.platforms: ["win32"]`；使用 Windows Named Pipe `\\.\pipe\...` 与无窗口进程控制） |
 | Node.js | 直接复用 DSH 宿主 Node.js 运行时（`process.execPath`）；开发构建与测试使用 Node 20+ |
 | MATLAB | **R2023a 或更高版本**。插件固定使用 `--matlab-session-mode=existing`，该模式从 R2023a 起支持 |
 | Simulink | Simulink 工具与 12 个 Simulink 技能需要 Simulink（官方要求 R2023a+）；MATLAB 技能本身不强制 |
@@ -43,7 +43,7 @@
 
 ## 安装
 
-插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)，当前预发布版本为 `v1.0.0-alpha.4`。
+插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)，当前预发布版本为 `v1.0.0-alpha.5`。
 
 ### 安装前确认
 
@@ -58,19 +58,19 @@
    - 指定 Release 标签的仓库地址（推荐，版本固定）：
 
    ```text
-   github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.4
+   github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.5
    ```
 
    - 或者直接填 Release 附件的下载链接：
 
    ```text
-   https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.4/dsh-matlab-lazy-mcp-1.0.0-alpha.4.tgz
+   https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.5/dsh-matlab-lazy-mcp-1.0.0-alpha.5.tgz
    ```
 
 也可以用命令行安装（把 `YOUR_PROFILE` 换成你的 profile 名，例如 `desktop`）：
 
 ```powershell
-dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.4
+dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.5
 ```
 
 ### 从本地源码目录安装（link）
@@ -183,7 +183,7 @@ DSH 会话 B ──stdio──▶ node dist/bridge/stdio-bridge.js ──┘  (\
 
 - `plugin-status.json`：插件每次加载时覆盖写入的诊断摘要（`serverName`、`matlabExeFound`、`pipeName`、`skillsCount`、`skillNames`、`skillsDir`、`dataDir`、`updatedAt`）。
 - `state/`：
-  - 发现缓存文件（缓存 `initialize` / `tools/list` 等响应；损坏或指纹变化时自动忽略并重建）。
+  - 发现缓存文件（`gateway-cache.json`，v4；缓存 `initialize` / `tools/list` 等响应，并兼容客户端协议版本协商降级；损坏、版本过旧或指纹变化时自动忽略并重建）。
   - 本轮 MATLAB 引导状态文件（如 `shared_matlab.ready`、`shared_matlab.pid.json`、`shared_matlab.boot_status.txt` 等，退出回收时尽力清理）。
 - `mcp-error-logs/`：官方 MATLAB MCP Server 的 error 级短命日志目录（路径长度受前置校验约束在 80 字符以内），启动前与退出后尽力删除。
 - `tmp/`：官方 server 与 MATLAB 的临时数据。超过 `tmpMaxSizeMiB`（默认 128 MiB）时仅在 MATLAB 未运行或确认已退出后清理修改时间超过 6 小时的顶层条目；`0` 禁用。
@@ -214,7 +214,7 @@ GitHub Actions 工作流（`.github/workflows/check.yml`）在 `windows-latest` 
 - `@deepseek-ai/schemastery`（`>=3.20.0 <4`）：`Config` schema 运行时；在 `peerDependencies` 中，由 DSH profile 提供，不随 tgz 打包；仓库内 `devDependencies` 的 `^3.20.0` 仅用于本地类型检查与测试解析。
 - `typescript`、`@types/node`：仅在 `devDependencies` 中用于编译与类型检查，不随运行时分发。
 
-在 DSH 0.4.0-alpha.1 的源码中核对过：`mcpManager.register()` 与 `skills.register()` 都会把注册绑定到调用方插件的 fiber，插件卸载或 HMR 重载时自动撤销，不需要在 `apply` 里额外返回清理函数。
+在 DSH 0.4.0-rc.1 中核对过：`mcpManager.register()` 与 `skills.register()` 都会把注册绑定到调用方插件的 fiber，插件卸载或 HMR 重载时自动撤销，不需要在 `apply` 里额外返回清理函数；`dsh.bundle.platforms` 声明为 `["win32"]`，`@deepseek-ai/schemastery` 3.21.0 兼容 `>=3.20.0 <4` 范围；并已针对 `@modelcontextprotocol/client` 2.2.0 的协议协商降级修复发现缓存与空闲回收（避免 `initialize` 与 `tools/list` 缓存键协议不一致导致官方 server 无法回收）。
 
 ## 许可
 

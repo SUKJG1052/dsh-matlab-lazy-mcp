@@ -1,5 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { removeEphemeralLogs } from '../matlab/cleanup.js'
 import { killProcessTree, spawnExecutable } from '../matlab/process.js'
 import {
@@ -15,6 +17,21 @@ export const OFFICIAL_STOP_GRACEFUL_MS = 8_000
 export const OFFICIAL_STOP_KILL_MS = 3_000
 
 const NEWLINE_BUF = Buffer.from('\n', 'utf8')
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json')
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown }
+    if (typeof parsed.version === 'string' && parsed.version.trim() !== '') {
+      return parsed.version.trim()
+    }
+  } catch {
+    // Fall back when package.json cannot be read.
+  }
+  return '1.0.0-alpha.5'
+}
+
+const DAEMON_CLIENT_VERSION = readPackageVersion()
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -356,7 +373,7 @@ export class OfficialServerManager {
       : {
           protocolVersion: options.initProtocol || '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'dsh-matlab-lazy-mcp-daemon', version: '1.0.0-alpha.4' },
+          clientInfo: { name: 'dsh-matlab-lazy-mcp-daemon', version: DAEMON_CLIENT_VERSION },
         }
 
     const protocol =

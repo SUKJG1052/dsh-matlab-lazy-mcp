@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
-export const CACHE_VERSION = 3
+export const CACHE_VERSION = 4
 
 export const GATEWAY_CACHEABLE_METHODS = new Set<string>([
   'initialize',

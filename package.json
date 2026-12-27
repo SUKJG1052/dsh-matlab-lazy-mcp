@@ -1,6 +1,6 @@
 {
   "name": "dsh-matlab-lazy-mcp",
-  "version": "1.0.0-alpha.4",
+  "version": "1.0.0-alpha.5",
   "type": "module",
   "description": "Windows-first self-contained DSH plugin built on pure TypeScript / Node.js (zero Python dependency) that bundles the official MathWorks MATLAB MCP Server runtime and extension manifests, connects through a thin stdio bridge and Named Pipe singleton daemon to a no-window, lazy-start shared MATLAB session with 120s idle shutdown and bounded temporary data cleanup, and registers 18 MATLAB/Simulink skills.",
   "license": "MIT",
@@ -37,7 +37,8 @@
   "exports": {
     ".": "./dist/index.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
@@ -58,7 +59,11 @@
     "pack:check": "npm pack --dry-run"
   },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
+      "platforms": [
+        "win32"
+      ],
       "patch": "./cordis.patch.yml"
     }
   },
