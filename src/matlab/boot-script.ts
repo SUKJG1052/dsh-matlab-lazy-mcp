@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import { atomicWriteFileSync } from '../utils/atomic-fs.js'
 
 /**
  * Stage `matlab_mcp_shared_boot.m` into the mutable data directory (`<dataDir>/boot/`).
@@ -25,6 +26,6 @@ export function stageBootScript(sourceBootScript: string, bootDir: string): stri
       // Fall through and overwrite.
     }
   }
-  writeFileSync(target, sourceContent)
+  atomicWriteFileSync(target, sourceContent)
   return target
 }

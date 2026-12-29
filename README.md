@@ -2,7 +2,7 @@
 
 面向 Windows 的纯 TypeScript / Node.js DSH 插件（**零 Python 依赖**）：把 MathWorks 官方 MATLAB MCP Server 的运行文件、工具扩展清单和 18 个官方技能打包进一个 DSH 插件。MATLAB 不会随 DSH 启动：只有第一个真正需要 MATLAB 的 MCP 请求到来时才无窗口地冷启动一个共享 MATLAB 会话；空闲 120 秒后自动回收，下次调用再按需冷启动。
 
-> 本 README 中的行为均以当前 `v1.0.0-alpha.5` 仓库源码为依据。插件包名仍是 `dsh-matlab-lazy-mcp`，`cordis.patch.yml` 的行 id 不变；显示名与文档统一使用 **DSH-MATLAB-Lazy-MCP**。
+> 本 README 中的行为均以当前 `v1.0.0` 仓库源码为依据。插件包名仍是 `dsh-matlab-lazy-mcp`，`cordis.patch.yml` 的行 id 不变；显示名与文档统一使用 **DSH-MATLAB-Lazy-MCP**。
 
 ## 功能
 
@@ -43,7 +43,7 @@
 
 ## 安装
 
-插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)，当前预发布版本为 `v1.0.0-alpha.5`。
+插件发布在 GitHub：[SUKJG1052/dsh-matlab-lazy-mcp](https://github.com/SUKJG1052/dsh-matlab-lazy-mcp)，当前正式版本为 `v1.0.0`。
 
 ### 安装前确认
 
@@ -58,19 +58,19 @@
    - 指定 Release 标签的仓库地址（推荐，版本固定）：
 
    ```text
-   github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.5
+   github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0
    ```
 
    - 或者直接填 Release 附件的下载链接：
 
    ```text
-   https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0-alpha.5/dsh-matlab-lazy-mcp-1.0.0-alpha.5.tgz
+   https://github.com/SUKJG1052/dsh-matlab-lazy-mcp/releases/download/v1.0.0/dsh-matlab-lazy-mcp-1.0.0.tgz
    ```
 
 也可以用命令行安装（把 `YOUR_PROFILE` 换成你的 profile 名，例如 `desktop`）：
 
 ```powershell
-dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0-alpha.5
+dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.0
 ```
 
 ### 从本地源码目录安装（link）
@@ -125,14 +125,14 @@ dsh plugin --profile YOUR_PROFILE add github:SUKJG1052/dsh-matlab-lazy-mcp#v1.0.
 | `startupTimeoutMs` | `180000` | 传给 DSH MCP 客户端的启动超时（毫秒）；前置校验为正整数且 `<= 2147483647` |
 | `matlabExe` | 自动探测 | `matlab.exe` 完整路径；缺失时插件仍能加载，首次工具调用返回可操作的 `matlab-missing` 错误 |
 | `workspace` | 用户主目录 | MATLAB 的初始工作目录与子进程 cwd；只创建、不删除 |
-| `dataDir` | `%DSH_HOME%\matlab-lazy-mcp`（`DSH_HOME` 未设时为 `~\.dsh\matlab-lazy-mcp`） | 可变运行数据目录；前置校验禁止设为盘符/共享根、用户主目录、Windows 目录、`DSH_HOME` 或插件安装目录本身（`dataDir !== packageDir`），且 `<dataDir>\mcp-error-logs` 总长度不得超过 **80 字符**（Windows `AF_UNIX` watchdog socket 路径上限） |
+| `dataDir` | `%DSH_HOME%\matlab-lazy-mcp`（`DSH_HOME` 未设时为 `~\.dsh\matlab-lazy-mcp`） | 可变运行数据目录；前置校验禁止设为盘符/共享根、用户主目录、Windows 目录（及其子目录）、`Program Files`、`APPDATA`、`LOCALAPPDATA`、`DSH_HOME` 或插件安装目录本身（`dataDir !== packageDir`），且 `<dataDir>\mcp-error-logs` 的 UTF-8 字节长度不得超过 **80 字节**（Windows `AF_UNIX` watchdog socket 路径上限） |
 | `artifactsDir` | 内置 `vendor/matlab-agentic-toolkits/v1` | 官方 server 与扩展清单所在目录；仅排查问题时覆盖 |
 
 相对路径按插件包目录解析；`~` 与 `~/...` 展开为用户主目录。
 
 ### 探测顺序
 
-- **MATLAB**：`config.matlabExe` → `MATLAB_MCP_MATLAB_EXE` → `MATLAB_LAZY_MATLAB_EXE` → `MATLAB_ROOT\bin\matlab.exe` → `PATH` 上的 `matlab.exe`。找不到时不在加载阶段报错，而是在首次需要 MATLAB 的工具调用时返回可操作的错误并提示如何设置（例如 `C:\Program Files\MATLAB\R2025a\bin\matlab.exe`）。
+- **MATLAB**：`config.matlabExe` → `MATLAB_MCP_MATLAB_EXE` → `MATLAB_LAZY_MATLAB_EXE` → `MATLAB_ROOT\bin\matlab.exe` → `PATH` 上的 `matlab.exe` → `Program Files\MATLAB\R20*` 自动扫描（优先选取 `>= R2023a` 的最高版本）。找不到时不在加载阶段报错，而是在首次需要 MATLAB 的工具调用时返回可操作的错误并提示如何设置（例如 `C:\Program Files\MATLAB\R2025a\bin\matlab.exe`）；若显式配置的 `config.matlabExe` 不存在，加载时记录告警。
 - 其他可用环境变量：`MATLAB_LAZY_WORKSPACE`、`MATLAB_LAZY_DATA_DIR`、`MATLAB_LAZY_ARTIFACTS_DIR`、`MATLAB_LAZY_SERVER_EXE`、`DSH_HOME`。`MATLAB_LAZY_SERVER_EXE` 指向的必须是官方 server 可执行文件。
 
 ### 配置示例
@@ -170,9 +170,9 @@ DSH 会话 B ──stdio──▶ node dist/bridge/stdio-bridge.js ──┘  (\
 ```
 
 1. **前置解析与注册**：插件加载时 `dist/index.js` 调用 `resolveRuntime()` 完成配置与路径前置校验（包括 `serverName` 正则、超时正整数上限、`dataDir !== packageDir`、`<dataDir>\mcp-error-logs` 80 字符上限），计算基于规范化 `dataDir` 的确定性命名管道路径 `\\.\pipe\dsh-matlab-lazy-<hash>`，随后通过 DSH 自身的 `process.execPath` 将 `dist/bridge/stdio-bridge.js` 注册为 stdio MCP 服务器。
-2. **薄桥接与按需拉起单例 Daemon**：DSH 启动 `stdio-bridge.js` 后，bridge 尝试连接 `\\.\pipe\dsh-matlab-lazy-<hash>`；若守护进程尚未运行，以脱离进程（`detached: true, windowsHide: true`）方式拉起 `dist/daemon/main.js` 并等待管道就绪。多个 DSH 会话并发连接同一管道，由 OS 保证命名管道监听唯一性。
-3. **发现缓存与懒加载**：守护进程维护发现缓存（指纹由官方 server 与两份 extension 清单元数据组成）。缓存命中时直接回答 `initialize`、`tools/list` 等元数据请求，**不启动官方 MCP server 也不启动 MATLAB**。
-4. **统一状态机与 Single-Flight 启动**：首个真正需要 MATLAB 的请求（如 `tools/call`、`resources/read`、`prompts/get`、`completion/complete`）驱动状态机进入 `STARTING`：拉起官方 `matlab-mcp-server.exe`（传入 `--matlab-session-mode=existing`、`--initialize-matlab-on-startup=false`、`--disable-telemetry=true`、`--log-folder=<dataDir>/mcp-error-logs`、`--log-level=error`）与无窗口 MATLAB（运行暂存到 `<dataDir>/boot/matlab_mcp_shared_boot.m` 的引导脚本调用 `shareMATLABSession()`）。并发到达的请求共享同一个启动 Promise（single-flight），就绪后统一转入 `RUNNING`。
+2. **薄桥接与按需拉起单例 Daemon**：DSH 启动 `stdio-bridge.js` 后，bridge 尝试连接 `\\.\pipe\dsh-matlab-lazy-<hash>`；若守护进程尚未运行，以脱离进程（`detached: true, windowsHide: true`）方式拉起 `dist/daemon/main.js` 并等待管道就绪。bridge 提供双向背压流控，并在命中正在退出的旧守护进程时自动透明重连并重放首批未响应报文。多个 DSH 会话并发连接同一管道，由 OS 保证命名管道监听唯一性；孤儿守护进程在无客户端连接时按超时自动退出。
+3. **发现缓存与懒加载**：守护进程维护发现缓存（指纹由官方 server 元数据与两份 extension 清单内容 SHA-256 组成，并有界淘汰非核心条目）。缓存命中时直接回答 `initialize`、`tools/list` 等元数据请求，**不启动官方 MCP server 也不启动 MATLAB**。
+4. **统一状态机与 Single-Flight 启动**：首个真正需要 MATLAB 的请求（如 `tools/call`、`resources/read`、`prompts/get`、`completion/complete`）驱动状态机进入 `STARTING`：拉起官方 `matlab-mcp-server.exe`（传入 `--matlab-session-mode=existing`、`--initialize-matlab-on-startup=false`、`--disable-telemetry=true`、`--log-folder=<dataDir>/mcp-error-logs`、`--log-level=error`）与无窗口 MATLAB（运行暂存到 `<dataDir>/boot/matlab_mcp_shared_boot.m` 的引导脚本调用 `shareMATLABSession()`，并以原子方式写入就绪状态与防 PID 复用的进程记录）。并发到达的请求（含 `initialize` 与合成初始化）共享同一个启动 Promise，官方 server 发起的 `ping` 由守护进程直答，其余反向请求（如 `roots/list`）精确路由至活跃客户端并还原原始 ID。
 5. **在途请求保护与空闲回收**：守护进程记录每个客户端的在途请求集合，并处理 `notifications/cancelled`。只要仍有在途请求（例如持续数分钟的 Simulink 仿真或代码生成，超过 120 秒），空闲回收定时器不会中止 MATLAB；全部在途请求完成后才重新计时，空闲满 `idleTimeoutSeconds`（默认 120 秒）后进入 `STOPPING` 停止共享 MATLAB 与官方 server，回到 `IDLE`。
 6. **OS 级瞬时断连回收**：每个客户端对应一条独立的 Named Pipe 连接。客户端正常退出或 DSH 被异常终止时，Windows 内核立即关闭该管道句柄并触发 `close` 事件；一旦所有客户端连接均已断开，守护进程立即回收共享 MATLAB、官方 server 与状态文件，无需 `.lease` 租约文件、2 秒轮询 watchdog、`msvcrt` 字节锁或 `tasklist.exe` 轮询。
 7. **共享 workspace 说明**：同一 `dataDir` 下的所有 DSH 会话共享同一个 MATLAB workspace，一个会话中的变量修改、`clear` 或崩溃会影响其他会话。需要工作区隔离时，请使用不同的 `dataDir` 与 `serverName` 分别配置。
@@ -181,7 +181,7 @@ DSH 会话 B ──stdio──▶ node dist/bridge/stdio-bridge.js ──┘  (\
 
 插件自身不写持久化日志文件，仅在 Daemon 内存中保留 200 条有界诊断环形缓冲区。`dataDir` 下均为有限、有界的数据：
 
-- `plugin-status.json`：插件每次加载时覆盖写入的诊断摘要（`serverName`、`matlabExeFound`、`pipeName`、`skillsCount`、`skillNames`、`skillsDir`、`dataDir`、`updatedAt`）。
+- `plugin-status.json`：插件每次加载时原子覆盖写入的诊断摘要（`pluginVersion`、`serverName`、`matlabExeFound`、`matlabExeSource`、`pipeName`、`skillsCount`、`skillNames`、`skillsDir`、`dataDir`、`updatedAt`），在守护进程或官方 server 异常退出/启动失败时同步写入结构化 `daemonDiagnostics`（含分类 `reason`、根因 `stderr`/日志尾部与最近事件）。
 - `state/`：
   - 发现缓存文件（`gateway-cache.json`，v4；缓存 `initialize` / `tools/list` 等响应，并兼容客户端协议版本协商降级；损坏、版本过旧或指纹变化时自动忽略并重建）。
   - 本轮 MATLAB 引导状态文件（如 `shared_matlab.ready`、`shared_matlab.pid.json`、`shared_matlab.boot_status.txt` 等，退出回收时尽力清理）。

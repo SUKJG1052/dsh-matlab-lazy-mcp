@@ -1,41 +1,29 @@
 import type { ChildProcess } from 'node:child_process'
-import { mkdirSync, readFileSync } from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { mkdirSync } from 'node:fs'
 import { removeEphemeralLogs } from '../matlab/cleanup.js'
-import { killProcessTree, spawnExecutable } from '../matlab/process.js'
+import { killProcessTree, killProcessTreeAsync, spawnExecutable } from '../matlab/process.js'
 import {
   decodeJsonObject,
   inspectMessageMetadata,
   LineFramer,
   serializeJsonRpcLine,
 } from '../protocol/jsonrpc-framer.js'
+import { readPackageVersion, sleep } from '../utils/atomic-fs.js'
+import { readRecentErrorLogTail } from '../utils/diagnostics.js'
 
 export const SYNTHETIC_INIT_ID = '__dsh_matlab_daemon_init__'
 export const DEFAULT_OFFICIAL_INIT_TIMEOUT_MS = 120_000
 export const OFFICIAL_STOP_GRACEFUL_MS = 8_000
 export const OFFICIAL_STOP_KILL_MS = 3_000
+export const MAX_STDERR_TAIL_CHARS = 4_096
+
+export interface OfficialServerExitInfo {
+  stderrTail: string
+  logTail: string | null
+}
 
 const NEWLINE_BUF = Buffer.from('\n', 'utf8')
-
-function readPackageVersion(): string {
-  try {
-    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json')
-    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown }
-    if (typeof parsed.version === 'string' && parsed.version.trim() !== '') {
-      return parsed.version.trim()
-    }
-  } catch {
-    // Fall back when package.json cannot be read.
-  }
-  return '1.0.0-alpha.5'
-}
-
 const DAEMON_CLIENT_VERSION = readPackageVersion()
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
 
 export interface OfficialServerManagerOptions {
   serverExe: string
@@ -48,7 +36,13 @@ export interface OfficialServerManagerOptions {
   stopGracefulMs?: number
   stopKillMs?: number
   onMessage?: (rawLine: Buffer) => void
-  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void
+  onExit?: (
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    serverGen: number,
+    expectedStop: boolean,
+    info?: OfficialServerExitInfo,
+  ) => void
   onSyntheticInitResult?: (protocol: string, result: unknown) => void
   onDiagnostic?: (event: string, detail?: Record<string, unknown>) => void
 }
@@ -82,11 +76,20 @@ export class OfficialServerManager {
   private readonly stopGracefulMs: number
   private readonly stopKillMs: number
   private onMessageCb?: (rawLine: Buffer) => void
-  private onExitCb?: (code: number | null, signal: NodeJS.Signals | null) => void
+  private onExitCb?: (
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    serverGen: number,
+    expectedStop: boolean,
+    info?: OfficialServerExitInfo,
+  ) => void
   private onSyntheticInitResultCb?: (protocol: string, result: unknown) => void
   private readonly onDiagnostic?: (event: string, detail?: Record<string, unknown>) => void
 
   private child: ChildProcess | null = null
+  private serverGeneration = 0
+  private expectedStopGeneration: number | null = null
+  private stderrTail = ''
   private _initialized = false
   private _initializedNotificationSent = false
   private startPromise: Promise<void> | null = null
@@ -112,13 +115,40 @@ export class OfficialServerManager {
 
   setHandlers(handlers: {
     onMessage?: (rawLine: Buffer) => void
-    onExit?: (code: number | null, signal: NodeJS.Signals | null) => void
+    onExit?: (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      serverGen: number,
+      expectedStop: boolean,
+      info?: OfficialServerExitInfo,
+    ) => void
     onSyntheticInitResult?: (protocol: string, result: unknown) => void
   }): void {
     if (handlers.onMessage !== undefined) this.onMessageCb = handlers.onMessage
     if (handlers.onExit !== undefined) this.onExitCb = handlers.onExit
     if (handlers.onSyntheticInitResult !== undefined) {
       this.onSyntheticInitResultCb = handlers.onSyntheticInitResult
+    }
+  }
+
+  get generation(): number {
+    return this.serverGeneration
+  }
+
+  get lastStderrTail(): string {
+    return this.stderrTail.trim()
+  }
+
+  get isSyntheticInitInFlight(): boolean {
+    return this.syntheticInitPromise !== null
+  }
+
+  async waitForSyntheticInitIfInFlight(): Promise<void> {
+    if (!this.syntheticInitPromise) return
+    try {
+      await this.syntheticInitPromise
+    } catch {
+      // Callers inspect `this.isInitialized` after awaiting.
     }
   }
 
@@ -230,7 +260,21 @@ export class OfficialServerManager {
     return await stopTask
   }
 
+  /**
+   * Synchronously force-kill the official server process during fatal daemon crashes.
+   */
+  forceKillSync(): void {
+    const pid = this.child?.pid
+    if (pid) {
+      killProcessTree(pid, 5_000)
+    }
+    this.child = null
+    this._initialized = false
+    this._initializedNotificationSent = false
+  }
+
   private async runStop(): Promise<void> {
+    this.expectedStopGeneration = this.serverGeneration
     if (this.pendingSyntheticInit) {
       const pending = this.pendingSyntheticInit
       this.pendingSyntheticInit = null
@@ -268,7 +312,7 @@ export class OfficialServerManager {
           sleep(this.stopKillMs).then(() => false),
         ])
         if (!killed && child.exitCode === null && child.pid) {
-          killProcessTree(child.pid)
+          await killProcessTreeAsync(child.pid)
           await Promise.race([exited, sleep(2_000)])
         }
       }
@@ -296,21 +340,41 @@ export class OfficialServerManager {
     const child = spawnExecutable(this.serverExe, this.serverArgs, {
       cwd: this.workspace,
       env: childEnv,
-      stdio: ['pipe', 'pipe', 'ignore'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })
 
+    this.serverGeneration += 1
+    const myGen = this.serverGeneration
+    this.stderrTail = ''
     this.child = child
     this._initialized = false
     this._initializedNotificationSent = false
-    this.onDiagnostic?.('official_server.spawned', { pid: child.pid })
+    this.onDiagnostic?.('official_server.spawned', { pid: child.pid, gen: myGen })
 
-    const framer = new LineFramer(line => {
-      this.handleStdoutLine(line)
-    })
+    const framer = new LineFramer(
+      line => {
+        this.handleStdoutLine(line)
+      },
+      {
+        onOverflow: droppedBytes => {
+          this.onDiagnostic?.('official_server.line_overflow', { droppedBytes, gen: myGen })
+        },
+      },
+    )
 
     child.stdin?.on('error', () => {
       // Ignore EPIPE / ERR_STREAM_DESTROYED during shutdown.
+    })
+
+    child.stderr?.on('error', () => {
+      // Ignore stderr stream errors during shutdown.
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      this.stderrTail += chunk.toString('utf8')
+      if (this.stderrTail.length > MAX_STDERR_TAIL_CHARS) {
+        this.stderrTail = this.stderrTail.slice(this.stderrTail.length - MAX_STDERR_TAIL_CHARS)
+      }
     })
 
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -345,17 +409,35 @@ export class OfficialServerManager {
           this._initialized = false
           this._initializedNotificationSent = false
         }
-        this.onDiagnostic?.('official_server.exited', { pid: child.pid, code, signal })
+        const expectedStop = this.expectedStopGeneration === myGen
+        const stderrSnapshot = this.stderrTail.trim()
+        const logTail = expectedStop ? null : readRecentErrorLogTail(this.mcpLogsDir)
+        this.onDiagnostic?.('official_server.exited', {
+          pid: child.pid,
+          code,
+          signal,
+          gen: myGen,
+          expectedStop,
+          ...(stderrSnapshot ? { stderrTail: stderrSnapshot.slice(-512) } : {}),
+        })
+        const stderrSuffix = stderrSnapshot ? `: ${stderrSnapshot}` : ''
         this.rejectSyntheticInit(
-          new Error(`Official MATLAB MCP server exited before initialization (code=${code}, signal=${signal})`),
+          new Error(
+            `Official MATLAB MCP server exited before initialization (code=${code}, signal=${signal})${stderrSuffix}`,
+          ),
         )
         if (!spawnResolved) {
           spawnResolved = true
           reject(
-            new Error(`Official MATLAB MCP server exited immediately (code=${code}, signal=${signal})`),
+            new Error(
+              `Official MATLAB MCP server exited immediately (code=${code}, signal=${signal})${stderrSuffix}`,
+            ),
           )
         }
-        this.onExitCb?.(code, signal)
+        this.onExitCb?.(code, signal, myGen, expectedStop, {
+          stderrTail: stderrSnapshot,
+          logTail,
+        })
       })
     })
   }
@@ -393,9 +475,11 @@ export class OfficialServerManager {
         if (this.pendingSyntheticInit?.timer === timer) {
           this.pendingSyntheticInit = null
         }
+        const stderrSnapshot = this.stderrTail.trim()
         reject(
           new Error(
-            `Timed out waiting for official MATLAB MCP server synthetic initialize after ${this.initTimeoutMs}ms`,
+            `Timed out waiting for official MATLAB MCP server synthetic initialize after ${this.initTimeoutMs}ms`
+              + (stderrSnapshot ? `: ${stderrSnapshot}` : ''),
           ),
         )
       }, this.initTimeoutMs)

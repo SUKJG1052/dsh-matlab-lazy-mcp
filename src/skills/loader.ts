@@ -36,9 +36,9 @@ function parseBoolean(value: unknown, fallback: boolean, field: string, file: st
 export function parseSkillFile(file: string): ParsedSkillFile {
   const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
   const lines = text.split(/\r?\n/)
-  if (lines[0] !== '---') throw new Error(`${file}: missing YAML frontmatter`)
+  if (lines[0]?.trim() !== '---') throw new Error(`${file}: missing YAML frontmatter`)
   let end = 1
-  while (end < lines.length && lines[end] !== '---' && lines[end] !== '...') end += 1
+  while (end < lines.length && lines[end]?.trim() !== '---' && lines[end]?.trim() !== '...') end += 1
   if (end >= lines.length) throw new Error(`${file}: unterminated YAML frontmatter`)
 
   const frontmatter = `${lines.slice(1, end).join('\n')}\n`
@@ -69,6 +69,7 @@ export function parseSkillFile(file: string): ParsedSkillFile {
 export function loadBundledSkills(skillsDir: string): SkillRegistration[] {
   if (!existsSync(skillsDir)) return []
   const skills: SkillRegistration[] = []
+  const seenNames = new Set<string>()
   const entries = readdirSync(skillsDir, { withFileTypes: true })
     .filter(entry => entry.isDirectory())
     .sort((left, right) => left.name.localeCompare(right.name))
@@ -78,10 +79,21 @@ export function loadBundledSkills(skillsDir: string): SkillRegistration[] {
     const file = path.join(directory, 'SKILL.md')
     if (!existsSync(file)) throw new Error(`matlab-lazy-mcp: ${file} is missing`)
     const { fields, content } = parseSkillFile(file)
-    const name = String(fields.name ?? entry.name)
+    let name: string
+    if (fields.name === undefined || fields.name === null) {
+      name = entry.name
+    } else if (typeof fields.name === 'string' && fields.name.trim() !== '') {
+      name = fields.name.trim()
+    } else {
+      throw new Error(`matlab-lazy-mcp: skill directory ${entry.name} declares invalid name`)
+    }
     if (name !== entry.name) {
       throw new Error(`matlab-lazy-mcp: skill directory ${entry.name} declares name ${name}`)
     }
+    if (seenNames.has(name)) {
+      throw new Error(`matlab-lazy-mcp: duplicate skill name ${name}`)
+    }
+    seenNames.add(name)
     const description = String(fields.description ?? '').trim()
     if (!description) throw new Error(`matlab-lazy-mcp: skill ${name} has no description`)
     const disableModelInvocation = parseBoolean(

@@ -2,13 +2,13 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
-  mkdirSync,
   readdirSync,
+  rmdirSync,
   rmSync,
   unlinkSync,
-  writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
+import { atomicWriteFileSync, sleep } from '../utils/atomic-fs.js'
 
 export const TMP_RETENTION_MS = 6 * 60 * 60 * 1000
 export const CLEANUP_STATUS_MAX_BYTES = 1024
@@ -38,10 +38,6 @@ export interface CleanupTmpResult {
   keptEntries: number
   cleaned: boolean
   skipped: string | null
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 /**
@@ -115,7 +111,13 @@ export function removeEntry(target: string): boolean {
   }
   try {
     if (info.isSymbolicLink()) {
-      unlinkSync(target)
+      try {
+        unlinkSync(target)
+      } catch {
+        // Windows NTFS directory junctions can fail unlinkSync with EPERM;
+        // rmdirSync removes only the reparse point without touching its target.
+        rmdirSync(target)
+      }
     } else if (info.isDirectory()) {
       try {
         rmSync(target, { recursive: true, force: true })
@@ -176,8 +178,7 @@ export function writeCleanupStatus(
   if (Buffer.byteLength(encoded, 'utf8') > CLEANUP_STATUS_MAX_BYTES) return
 
   try {
-    mkdirSync(stateDir, { recursive: true })
-    writeFileSync(statusFile, encoded, 'utf8')
+    atomicWriteFileSync(statusFile, encoded)
   } catch {
     // Diagnostics are best-effort.
   }

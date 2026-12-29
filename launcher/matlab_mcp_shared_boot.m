@@ -43,7 +43,14 @@ try
     % the launcher usable if the add-on catalog has not been refreshed yet;
     % it does not modify pathdef.m, startup.m, or any installed file.
     if isempty(which('shareMATLABSession'))
-        addonsRoot = fullfile(getenv('APPDATA'), 'MathWorks', 'MATLAB Add-Ons');
+        appDataRoot = getenv('APPDATA');
+        if isempty(appDataRoot)
+            userProfile = getenv('USERPROFILE');
+            if ~isempty(userProfile)
+                appDataRoot = fullfile(userProfile, 'AppData', 'Roaming');
+            end
+        end
+        addonsRoot = fullfile(appDataRoot, 'MathWorks', 'MATLAB Add-Ons');
         % Add-On folders are versioned (`<Name>@<version>`), so the fallback
         % resolves the highest installed version of each expected Add-On
         % instead of pinning the version that happened to be current when
@@ -98,12 +105,7 @@ catch e
             feature('getpid'), e.message);
         fclose(statusId);
     end
-    readyId = fopen(readyFile, 'w');
-    if readyId ~= -1
-        fprintf(readyId, 'ERROR pid=%d %s\n', ...
-            feature('getpid'), e.message);
-        fclose(readyId);
-    end
+    writeAtomicTextFile(readyFile, sprintf('ERROR pid=%d %s\n', feature('getpid'), e.message));
     return;
 end
 
@@ -114,14 +116,32 @@ if statusId ~= -1
     fclose(statusId);
 end
 
-readyId = fopen(readyFile, 'w');
-if readyId ~= -1
-    fprintf(readyId, 'READY pid=%d gen=%d time=%s mode=nodesktop\n', ...
-        feature('getpid'), genValue, char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss')));
-    fclose(readyId);
-end
+writeAtomicTextFile(readyFile, sprintf('READY pid=%d gen=%d time=%s mode=nodesktop\n', ...
+    feature('getpid'), genValue, char(datetime('now', 'Format', 'yyyy-MM-dd''T''HH:mm:ss'))));
 
 % Return to the idle MATLAB command prompt; the holder keeps stdin open.
+end
+
+function writeAtomicTextFile(targetFile, textContent)
+%WRITEATOMICTEXTFILE Atomically write text via a sibling .tmp file and movefile.
+tmpFile = [targetFile '.tmp'];
+fid = fopen(tmpFile, 'w');
+if fid ~= -1
+    fprintf(fid, '%s', textContent);
+    fclose(fid);
+    [ok, ~, ~] = movefile(tmpFile, targetFile, 'f');
+    if ok
+        return;
+    end
+    if isfile(tmpFile)
+        delete(tmpFile);
+    end
+end
+fid = fopen(targetFile, 'w');
+if fid ~= -1
+    fprintf(fid, '%s', textContent);
+    fclose(fid);
+end
 end
 
 function latestRoot = pickLatestAddon(addonsRoot, namePattern)

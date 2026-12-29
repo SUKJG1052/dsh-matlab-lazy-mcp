@@ -4,6 +4,7 @@
  */
 
 export const FULL_JSON_DECODE_LIMIT_BYTES = 1024 * 1024
+export const DEFAULT_MAX_LINE_BYTES = 64 * 1024 * 1024
 
 export type JsonRpcId = string | number | null
 
@@ -128,7 +129,11 @@ const INVALID_TOKEN = Symbol.for('invalid')
  */
 export function peekJsonRpcFields(raw: Buffer): JsonRpcMetadata | null {
   const n = raw.length
-  let i = skipWs(raw, 0)
+  let start = 0
+  if (n >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+    start = 3
+  }
+  let i = skipWs(raw, start)
   if (i >= n || raw[i] !== BYTE_LBRACE) return null
   i += 1
 
@@ -140,16 +145,19 @@ export function peekJsonRpcFields(raw: Buffer): JsonRpcMetadata | null {
   let method: string | undefined = undefined
   let hasResult = false
   let hasError = false
+  let expectEntry = false
 
   while (i < n) {
     i = skipWs(raw, i)
     if (i >= n) return null
     const ch = raw[i]!
     if (ch === BYTE_RBRACE) {
+      if (expectEntry) return null
       i += 1
       break
     }
     if (ch !== BYTE_QUOTE) return null
+    expectEntry = false
 
     const keyEnd = skipJsonString(raw, i)
     if (keyEnd < 0) return null
@@ -194,6 +202,7 @@ export function peekJsonRpcFields(raw: Buffer): JsonRpcMetadata | null {
     i = skipWs(raw, i)
     if (i >= n) return null
     if (raw[i] === BYTE_COMMA) {
+      expectEntry = true
       i += 1
       continue
     }
@@ -285,7 +294,8 @@ export function rewriteMessageId(
 
 export function decodeJsonObject(raw: Buffer): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(raw.toString('utf8')) as unknown
+    const text = raw.toString('utf8').replace(/^\uFEFF/, '')
+    const parsed = JSON.parse(text) as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
     return parsed as Record<string, unknown>
   } catch {
@@ -305,27 +315,73 @@ export function jsonRpcIdKey(id: unknown): string {
   }
 }
 
+export interface LineFramerOptions {
+  maxLineBytes?: number
+  onOverflow?: (droppedBytes: number) => void
+}
+
 /**
  * Incremental newline-delimited Buffer framer.
- * Avoids quadratic buffer copies when receiving large multi-chunk lines.
+ * Avoids quadratic buffer copies when receiving large multi-chunk lines and
+ * discards oversized lines cleanly without exhausting memory.
  */
 export class LineFramer {
   private readonly pendingChunks: Buffer[] = []
   private readonly onLine: (line: Buffer) => void
+  private readonly maxLineBytes: number
+  private readonly onOverflow?: (droppedBytes: number) => void
+  private pendingBytes = 0
+  private droppingOverflowLine = false
+  private droppedBytes = 0
 
-  constructor(onLine: (line: Buffer) => void) {
+  constructor(onLine: (line: Buffer) => void, options: LineFramerOptions = {}) {
     this.onLine = onLine
+    this.maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES
+    this.onOverflow = options.onOverflow
   }
 
   push(chunk: Buffer): void {
     let offset = 0
     while (offset < chunk.length) {
       const nl = chunk.indexOf(BYTE_LF, offset)
+      if (this.droppingOverflowLine) {
+        if (nl < 0) {
+          this.droppedBytes += chunk.length - offset
+          return
+        }
+        this.droppedBytes += nl - offset
+        const totalDropped = this.droppedBytes
+        this.droppingOverflowLine = false
+        this.droppedBytes = 0
+        this.onOverflow?.(totalDropped)
+        offset = nl + 1
+        continue
+      }
+
       if (nl < 0) {
-        this.pendingChunks.push(offset === 0 ? chunk : chunk.subarray(offset))
+        const segment = offset === 0 ? chunk : chunk.subarray(offset)
+        if (this.pendingBytes + segment.length > this.maxLineBytes) {
+          this.droppedBytes = this.pendingBytes + segment.length
+          this.pendingChunks.length = 0
+          this.pendingBytes = 0
+          this.droppingOverflowLine = true
+          return
+        }
+        this.pendingChunks.push(segment)
+        this.pendingBytes += segment.length
         return
       }
+
       const tail = chunk.subarray(offset, nl)
+      if (this.pendingBytes + tail.length > this.maxLineBytes) {
+        const totalDropped = this.pendingBytes + tail.length
+        this.pendingChunks.length = 0
+        this.pendingBytes = 0
+        this.onOverflow?.(totalDropped)
+        offset = nl + 1
+        continue
+      }
+
       let line: Buffer
       if (this.pendingChunks.length === 0) {
         line = tail
@@ -333,6 +389,7 @@ export class LineFramer {
         this.pendingChunks.push(tail)
         line = Buffer.concat(this.pendingChunks)
         this.pendingChunks.length = 0
+        this.pendingBytes = 0
       }
       if (line.length > 0 && line[line.length - 1] === BYTE_CR) {
         line = line.subarray(0, line.length - 1)
@@ -345,9 +402,17 @@ export class LineFramer {
   }
 
   flush(): void {
+    if (this.droppingOverflowLine) {
+      const totalDropped = this.droppedBytes
+      this.droppingOverflowLine = false
+      this.droppedBytes = 0
+      this.onOverflow?.(totalDropped)
+      return
+    }
     if (this.pendingChunks.length === 0) return
     let line = Buffer.concat(this.pendingChunks)
     this.pendingChunks.length = 0
+    this.pendingBytes = 0
     if (line.length > 0 && line[line.length - 1] === BYTE_CR) {
       line = line.subarray(0, line.length - 1)
     }

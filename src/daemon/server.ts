@@ -22,9 +22,14 @@ import {
   DiscoveryCache,
   GATEWAY_CACHEABLE_METHODS,
 } from './cache.js'
-import { OfficialServerManager } from './official-server.js'
+import {
+  classifyOfficialServerFailure,
+  formatAgentDiagnosticMessage,
+} from '../utils/diagnostics.js'
+import { OfficialServerManager, type OfficialServerExitInfo } from './official-server.js'
 import {
   DiagnosticRingBuffer,
+  flushDiagnosticsToPluginStatus,
   MatlabStateMachine,
   type MatlabProcessController,
   type MatlabState,
@@ -38,6 +43,8 @@ export const MATLAB_REQUEST_METHODS = new Set<string>([
 ])
 
 export const DEFAULT_SHUTDOWN_GRACE_MS = 150
+export const DEFAULT_INITIAL_CLIENT_TIMEOUT_MS = 15_000
+const REVERSE_REQ_PREFIX = '__dsh_srv_req_'
 
 const NEWLINE_BUF = Buffer.from('\n', 'utf8')
 
@@ -70,9 +77,18 @@ interface PendingRequest {
   reqKey: string
   method: string
   isMatlabMethod: boolean
+  detached?: boolean
+  sentServerGen: number | null
   protocol?: string
   requestedProtocol?: string
   paramsKey?: string
+}
+
+interface PendingReverseRequest {
+  reverseId: string
+  serverId: JsonRpcId
+  sessionId: string
+  serverGen: number
 }
 
 export interface DaemonServerOptions {
@@ -93,6 +109,7 @@ export interface DaemonServerOptions {
   sessionFile?: string
   sessionWaitMs?: number
   shutdownGraceMs?: number
+  initialClientTimeoutMs?: number
   initTimeoutMs?: number
   env?: NodeJS.ProcessEnv
   diagnostics?: DiagnosticRingBuffer
@@ -125,21 +142,31 @@ export class DaemonServer {
   readonly closed: Promise<void>
 
   private readonly shutdownGraceMs: number
+  private readonly initialClientTimeoutMs: number
   private readonly idleTimeoutMs: number
+  private readonly serverExe: string
+  private readonly matlabExe?: string
+  private readonly processManager: MatlabProcessController
   private readonly sessions = new Map<string, ClientSession>()
   private readonly upstreamPending = new Map<number, PendingRequest>()
-  private readonly clientToUpstream = new Map<string, number>()
+  private readonly clientToUpstream = new Map<string, Set<number>>()
+  private readonly reversePending = new Map<string, PendingReverseRequest>()
   private readonly serverInFlight = new Set<string>()
 
   private server: net.Server | null = null
   private nextSessionSeq = 1
   private nextUpstreamId = 1
+  private nextReverseReqSeq = 1
+  private lastActiveSessionId: string | null = null
   private lastInitParams?: Record<string, unknown>
   private lastInitProtocol?: string
   private lastInitResult?: unknown
   private directInitInFlight: Promise<void> | null = null
   private resolveDirectInit: (() => void) | null = null
+  private directInitUpstreamId: number | null = null
+  private pendingInitializedNotification = false
   private shutdownTimer: NodeJS.Timeout | null = null
+  private initialClientTimer: NodeJS.Timeout | null = null
   private officialIdleTimer: NodeJS.Timeout | null = null
   private shutdownPromise: Promise<void> | null = null
   private shuttingDown = false
@@ -153,10 +180,16 @@ export class DaemonServer {
     this.bootDir = options.bootDir ?? path.join(this.dataDir, 'boot')
     this.mcpLogsDir = options.mcpLogsDir ?? path.join(this.dataDir, 'mcp-error-logs')
     this.shutdownGraceMs = Math.max(0, options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS)
+    this.initialClientTimeoutMs = Math.max(
+      0,
+      options.initialClientTimeoutMs ?? DEFAULT_INITIAL_CLIENT_TIMEOUT_MS,
+    )
     this.idleTimeoutMs =
       options.idleTimeoutMs !== undefined
         ? Math.max(0, options.idleTimeoutMs)
         : Math.max(0, Math.floor((options.idleTimeoutSeconds ?? 120) * 1000))
+    this.serverExe = options.serverExe
+    this.matlabExe = options.matlabExe
 
     this.diagnostics = options.diagnostics ?? new DiagnosticRingBuffer()
 
@@ -177,6 +210,7 @@ export class DaemonServer {
         env: options.env,
         onDiagnostic: (event, detail) => this.diagnostics.info(event, detail),
       })
+    this.processManager = processManager
 
     this.stateMachine = new MatlabStateMachine({
       processManager,
@@ -200,15 +234,10 @@ export class DaemonServer {
       env: options.env,
       initTimeoutMs: options.initTimeoutMs,
       onMessage: line => this.handleOfficialServerLine(line),
-      onExit: (code, signal) => this.handleOfficialServerExit(code, signal),
+      onExit: (code, signal, serverGen, expectedStop, exitInfo) =>
+        this.handleOfficialServerExit(code, signal, serverGen, expectedStop, exitInfo),
       onSyntheticInitResult: (protocol, result) => {
-        this.lastInitProtocol = protocol
-        this.lastInitResult = result
-        this.cache.put({ method: 'initialize', protocol, paramsKey: '{}', result })
-        const requested = extractResultProtocol(this.lastInitParams)
-        if (requested && requested !== protocol) {
-          this.cache.put({ method: 'initialize', protocol: requested, paramsKey: '{}', result })
-        }
+        this.recordNegotiatedInit(result, protocol)
       },
       onDiagnostic: (event, detail) => this.diagnostics.info(event, detail),
     })
@@ -270,6 +299,15 @@ export class DaemonServer {
     this.server = server
     this.diagnostics.info('daemon.listening', { pipeName: this.pipeName })
 
+    if (this.initialClientTimeoutMs > 0 && this.sessions.size === 0) {
+      this.initialClientTimer = setTimeout(() => {
+        this.initialClientTimer = null
+        if (this.sessions.size === 0 && !this.shuttingDown) {
+          void this.shutdown('initial-client-timeout')
+        }
+      }, this.initialClientTimeoutMs)
+    }
+
     if (this.idleTimeoutMs > 0) {
       const intervalMs = Math.min(500, Math.max(50, Math.floor(this.idleTimeoutMs / 4)))
       this.officialIdleTimer = setInterval(() => {
@@ -289,6 +327,17 @@ export class DaemonServer {
   }
 
   /**
+   * Synchronously force-kill managed child processes during fatal crashes.
+   */
+  forceCleanupSync(): void {
+    this.officialServer.forceKillSync()
+    const maybeForceKill = this.processManager as Partial<{ forceKillOwnedSync: () => void }>
+    if (typeof maybeForceKill.forceKillOwnedSync === 'function') {
+      maybeForceKill.forceKillOwnedSync()
+    }
+  }
+
+  /**
    * Single-flight graceful shutdown of the daemon, MATLAB, official server,
    * and Named Pipe listener.
    */
@@ -299,6 +348,7 @@ export class DaemonServer {
 
     this.shuttingDown = true
     this.cancelShutdownTimer()
+    this.cancelInitialClientTimer()
     if (this.officialIdleTimer !== null) {
       clearInterval(this.officialIdleTimer)
       this.officialIdleTimer = null
@@ -320,6 +370,7 @@ export class DaemonServer {
         this.sessions.clear()
         this.upstreamPending.clear()
         this.clientToUpstream.clear()
+        this.reversePending.clear()
         this.serverInFlight.clear()
         this.stateMachine.clearInFlight()
         this.releaseDirectInitLock()
@@ -349,19 +400,28 @@ export class DaemonServer {
     }
 
     this.cancelShutdownTimer()
+    this.cancelInitialClientTimer()
     const sessionId = `c${this.nextSessionSeq++}`
     const session: ClientSession = {
       id: sessionId,
       socket,
-      framer: new LineFramer(line => {
-        this.handleClientLine(session, line)
-      }),
+      framer: new LineFramer(
+        line => {
+          this.handleClientLine(session, line)
+        },
+        {
+          onOverflow: droppedBytes => {
+            this.diagnostics.warn('daemon.client_line_overflow', { sessionId, droppedBytes })
+          },
+        },
+      ),
       activeUpstreamIds: new Set<number>(),
       halfClosed: false,
       pendingLocalTasks: 0,
     }
 
     this.sessions.set(sessionId, session)
+    this.lastActiveSessionId = sessionId
     this.diagnostics.info('daemon.client_connected', {
       sessionId,
       sessions: this.sessions.size,
@@ -392,6 +452,18 @@ export class DaemonServer {
     }
 
     for (const upstreamId of Array.from(session.activeUpstreamIds)) {
+      if (this.directInitUpstreamId === upstreamId) {
+        // Keep the in-flight upstream `initialize` alive in detached mode so
+        // waiting concurrent sessions still receive the negotiated result
+        // instead of deadlocking.
+        const pending = this.upstreamPending.get(upstreamId)
+        if (pending) {
+          pending.detached = true
+          this.removeClientKey(pending.clientKey, upstreamId)
+          session.activeUpstreamIds.delete(upstreamId)
+          continue
+        }
+      }
       const pending = this.finishPending(upstreamId)
       if (pending && this.officialServer.isRunning) {
         this.officialServer.send(
@@ -402,6 +474,28 @@ export class DaemonServer {
           }),
         )
       }
+    }
+
+    for (const [reverseId, entry] of Array.from(this.reversePending.entries())) {
+      if (entry.sessionId !== session.id) continue
+      this.reversePending.delete(reverseId)
+      if (this.officialServer.isRunning && this.officialServer.generation === entry.serverGen) {
+        this.officialServer.send(
+          serializeJsonRpcLine({
+            jsonrpc: '2.0',
+            id: entry.serverId,
+            error: {
+              code: -32603,
+              message: 'Target MCP client disconnected before responding',
+            },
+          }),
+        )
+      }
+    }
+
+    if (this.lastActiveSessionId === session.id) {
+      const next = this.sessions.keys().next()
+      this.lastActiveSessionId = next.done ? null : next.value
     }
 
     this.diagnostics.info('daemon.client_disconnected', {
@@ -431,6 +525,13 @@ export class DaemonServer {
     }
   }
 
+  private cancelInitialClientTimer(): void {
+    if (this.initialClientTimer !== null) {
+      clearTimeout(this.initialClientTimer)
+      this.initialClientTimer = null
+    }
+  }
+
   private maybeEndHalfClosedSession(session: ClientSession): void {
     if (
       session.halfClosed
@@ -449,9 +550,26 @@ export class DaemonServer {
   private handleClientLine(session: ClientSession, rawLine: Buffer): void {
     const meta = inspectMessageMetadata(rawLine)
     if (!meta) return
+    this.lastActiveSessionId = session.id
 
     // Client response to a server-initiated request (no method, has id).
     if (!meta.hasMethod && meta.hasId) {
+      if (typeof meta.id === 'string') {
+        const reverse = this.reversePending.get(meta.id)
+        if (reverse) {
+          if (reverse.sessionId !== session.id) return
+          this.reversePending.delete(meta.id)
+          if (this.officialServer.isRunning && this.officialServer.generation === reverse.serverGen) {
+            const restored = rewriteMessageId(rawLine, meta, reverse.serverId)
+            this.officialServer.send(restored)
+          }
+          return
+        }
+        if (meta.id.startsWith(REVERSE_REQ_PREFIX)) {
+          // Stale or unknown daemon-allocated reverse request id.
+          return
+        }
+      }
       if (this.officialServer.isRunning) {
         this.officialServer.send(rawLine)
       }
@@ -476,11 +594,19 @@ export class DaemonServer {
     rawLine: Buffer,
   ): void {
     if (method === 'notifications/initialized') {
-      if (!this.officialServer.isRunning || this.officialServer.hasSentInitializedNotification) {
+      if (this.officialServer.hasSentInitializedNotification) {
         return
       }
-      this.officialServer.send(rawLine)
-      this.officialServer.markInitializedNotificationSent()
+      if (this.officialServer.isRunning && this.officialServer.isInitialized) {
+        this.officialServer.send(rawLine)
+        this.officialServer.markInitializedNotificationSent()
+        this.pendingInitializedNotification = false
+        return
+      }
+      if (this.directInitInFlight !== null) {
+        // Defer until the in-flight direct `initialize` response completes.
+        this.pendingInitializedNotification = true
+      }
       return
     }
 
@@ -494,20 +620,31 @@ export class DaemonServer {
         return
       }
       const clientKey = `${session.id}:${jsonRpcIdKey(params.requestId)}`
-      const upstreamId = this.clientToUpstream.get(clientKey)
-      if (upstreamId !== undefined) {
-        const pending = this.finishPending(upstreamId)
-        if (pending && this.officialServer.isRunning) {
-          this.officialServer.send(
-            serializeJsonRpcLine({
-              jsonrpc: '2.0',
-              method: 'notifications/cancelled',
-              params: {
-                ...params,
-                requestId: upstreamId,
-              },
-            }),
-          )
+      const upstreamSet = this.clientToUpstream.get(clientKey)
+      if (upstreamSet && upstreamSet.size > 0) {
+        for (const upstreamId of Array.from(upstreamSet)) {
+          if (this.directInitUpstreamId === upstreamId) {
+            const pending = this.upstreamPending.get(upstreamId)
+            if (pending) {
+              pending.detached = true
+              this.removeClientKey(pending.clientKey, upstreamId)
+              session.activeUpstreamIds.delete(upstreamId)
+              continue
+            }
+          }
+          const pending = this.finishPending(upstreamId)
+          if (pending && this.officialServer.isRunning) {
+            this.officialServer.send(
+              serializeJsonRpcLine({
+                jsonrpc: '2.0',
+                method: 'notifications/cancelled',
+                params: {
+                  ...params,
+                  requestId: upstreamId,
+                },
+              }),
+            )
+          }
         }
         this.maybeEndHalfClosedSession(session)
       }
@@ -604,23 +741,20 @@ export class DaemonServer {
         return
       }
 
-      // If another session's cold `initialize` is already in flight, wait for it
-      // and replay the resulting cached initialize response instead of sending a
-      // duplicate `initialize` to the official server.
-      if (this.directInitInFlight) {
+      // If another session's cold `initialize` OR a daemon synthetic initialize
+      // is already in flight, wait for it and replay the resulting cached
+      // initialize response instead of sending a duplicate `initialize`.
+      if (this.directInitInFlight || this.officialServer.isSyntheticInitInFlight) {
+        const waitPromise = this.directInitInFlight ?? this.officialServer.waitForSyntheticInitIfInFlight()
         session.pendingLocalTasks += 1
-        void this.directInitInFlight.finally(() => {
+        void waitPromise.finally(() => {
           session.pendingLocalTasks -= 1
           if (!this.sessions.has(session.id)) return
           if (this.officialServer.isInitialized) {
             const initResult = this.getCachedOrSynthesizedInitResult(protocol)
-            const resolvedProtocol = extractResultProtocol(initResult) ?? protocol ?? this.lastInitProtocol
+            const resolvedProtocol = this.recordNegotiatedInit(initResult, protocol, session)
             if (resolvedProtocol) {
               session.lastInitProtocol = resolvedProtocol
-              this.lastInitProtocol = resolvedProtocol
-            }
-            if (protocol && resolvedProtocol && protocol !== resolvedProtocol) {
-              this.cache.put({ method: 'initialize', protocol, paramsKey: '{}', result: initResult })
             }
             this.sendJsonToSession(session, {
               jsonrpc: '2.0',
@@ -635,8 +769,8 @@ export class DaemonServer {
         return
       }
 
-      this.acquireDirectInitLock()
-      this.forwardToOfficialServer(session, meta, rawLine, protocol, '{}', protocol)
+      const upstreamId = this.forwardToOfficialServer(session, meta, rawLine, protocol, '{}', protocol)
+      this.acquireDirectInitLock(upstreamId)
       return
     }
 
@@ -671,7 +805,7 @@ export class DaemonServer {
     protocol?: string,
     paramsKey?: string,
     requestedProtocol?: string,
-  ): void {
+  ): number {
     const method = meta.method!
     const originalId = meta.id!
     const upstreamId = this.nextUpstreamId++
@@ -687,6 +821,7 @@ export class DaemonServer {
       reqKey,
       method,
       isMatlabMethod,
+      sentServerGen: null,
       ...(protocol !== undefined ? { protocol } : {}),
       ...(requestedProtocol !== undefined ? { requestedProtocol } : {}),
       ...(paramsKey !== undefined ? { paramsKey } : {}),
@@ -698,10 +833,11 @@ export class DaemonServer {
       this.stateMachine.beginRequest(reqKey)
     }
     this.upstreamPending.set(upstreamId, pending)
-    this.clientToUpstream.set(clientKey, upstreamId)
+    this.addClientKey(clientKey, upstreamId)
     session.activeUpstreamIds.add(upstreamId)
 
     void this.dispatchPendingRequest(session, pending, meta, rawLine)
+    return upstreamId
   }
 
   private async dispatchPendingRequest(
@@ -720,6 +856,13 @@ export class DaemonServer {
       }
 
       const syntheticInit = pending.method !== 'initialize'
+      if (syntheticInit && this.directInitInFlight) {
+        await this.directInitInFlight
+        if (!this.upstreamPending.has(pending.upstreamId)) {
+          return
+        }
+      }
+
       await this.officialServer.ensureStarted({
         syntheticInit,
         initParams: session.lastInitParams ?? this.lastInitParams,
@@ -732,23 +875,19 @@ export class DaemonServer {
 
       if (pending.method === 'initialize' && this.officialServer.isInitialized) {
         this.finishPending(pending.upstreamId)
-        this.releaseDirectInitLock()
+        if (this.directInitUpstreamId === pending.upstreamId) {
+          this.releaseDirectInitLock()
+        }
         const initResult = this.getCachedOrSynthesizedInitResult(pending.protocol)
-        const resolvedProtocol = extractResultProtocol(initResult) ?? pending.protocol ?? this.lastInitProtocol
-        if (resolvedProtocol) {
-          session.lastInitProtocol = resolvedProtocol
-          this.lastInitProtocol = resolvedProtocol
+        this.recordNegotiatedInit(initResult, pending.requestedProtocol ?? pending.protocol, session)
+        if (!pending.detached && this.sessions.has(session.id)) {
+          this.sendJsonToSession(session, {
+            jsonrpc: '2.0',
+            id: pending.originalId,
+            result: initResult,
+          })
+          this.maybeEndHalfClosedSession(session)
         }
-        const reqProtocol = pending.requestedProtocol ?? pending.protocol
-        if (reqProtocol && resolvedProtocol && reqProtocol !== resolvedProtocol) {
-          this.cache.put({ method: 'initialize', protocol: reqProtocol, paramsKey: '{}', result: initResult })
-        }
-        this.sendJsonToSession(session, {
-          jsonrpc: '2.0',
-          id: pending.originalId,
-          result: initResult,
-        })
-        this.maybeEndHalfClosedSession(session)
         return
       }
 
@@ -757,16 +896,23 @@ export class DaemonServer {
       if (!sent) {
         throw new Error('Official MATLAB MCP server stdin is not writable')
       }
+      pending.sentServerGen = this.officialServer.generation
     } catch (error) {
       const removed = this.finishPending(pending.upstreamId)
-      if (pending.method === 'initialize') {
+      if (pending.method === 'initialize' && this.directInitUpstreamId === pending.upstreamId) {
         this.releaseDirectInitLock()
       }
-      if (!removed) {
+      if (!removed || removed.detached) {
         return
       }
 
       if (error instanceof MatlabStartupError) {
+        flushDiagnosticsToPluginStatus(this.dataDir, {
+          reason: error.diagnostic?.code ?? error.reason,
+          error: error.diagnostic?.cause ?? error.message,
+          state: this.stateMachine.state,
+          diagnostics: this.diagnostics.snapshot(),
+        })
         this.sendJsonToSession(session, {
           jsonrpc: '2.0',
           id: pending.originalId,
@@ -774,23 +920,57 @@ export class DaemonServer {
             code: -32603,
             message: error.message,
             data: {
+              plugin: 'dsh-matlab-lazy-mcp',
               reason: error.reason,
               ...(error.reason === 'matlab-missing' ? { matlabExe: null } : {}),
+              ...(error.diagnostic
+                ? {
+                    diagnosticCode: error.diagnostic.code,
+                    ...(error.diagnostic.cause ? { cause: error.diagnostic.cause } : {}),
+                    context: error.diagnostic.context,
+                    hints: error.diagnostic.hints,
+                  }
+                : {}),
             },
           },
         })
       } else {
         const message = error instanceof Error ? error.message : String(error)
+        const report = classifyOfficialServerFailure({
+          code: null,
+          signal: null,
+          stderrTail: this.officialServer.lastStderrTail,
+          errorMessage: message,
+          mcpLogsDir: this.mcpLogsDir,
+          dataDir: this.dataDir,
+          serverExe: this.serverExe,
+          matlabExe: this.matlabExe,
+          pipeName: this.pipeName,
+        })
         this.diagnostics.error('daemon.dispatch_failed', {
           method: pending.method,
+          code: report.code,
           message,
+        })
+        flushDiagnosticsToPluginStatus(this.dataDir, {
+          reason: report.code,
+          error: report.cause ?? report.summary,
+          state: this.stateMachine.state,
+          diagnostics: this.diagnostics.snapshot(),
         })
         this.sendJsonToSession(session, {
           jsonrpc: '2.0',
           id: pending.originalId,
           error: {
             code: -32603,
-            message,
+            message: formatAgentDiagnosticMessage(report),
+            data: {
+              plugin: 'dsh-matlab-lazy-mcp',
+              reason: report.code,
+              ...(report.cause ? { cause: report.cause } : {}),
+              context: report.context,
+              hints: report.hints,
+            },
           },
         })
       }
@@ -819,32 +999,25 @@ export class DaemonServer {
           const result = decoded.result
           if (pending.method === 'initialize') {
             this.officialServer.markInitialized()
-            const resolvedProtocol =
-              extractResultProtocol(result)
-              ?? pending.protocol
-              ?? this.lastInitProtocol
-              ?? '2024-11-05'
-            this.lastInitProtocol = resolvedProtocol
-            this.lastInitResult = result
-            const originatingSession = this.sessions.get(pending.sessionId)
-            if (originatingSession) {
-              originatingSession.lastInitProtocol = resolvedProtocol
-            }
-            this.cache.put({
-              method: 'initialize',
-              protocol: resolvedProtocol,
-              paramsKey: '{}',
+            const originatingSession = pending.detached ? undefined : this.sessions.get(pending.sessionId)
+            this.recordNegotiatedInit(
               result,
-            })
-            if (pending.requestedProtocol && pending.requestedProtocol !== resolvedProtocol) {
-              this.cache.put({
-                method: 'initialize',
-                protocol: pending.requestedProtocol,
-                paramsKey: '{}',
-                result,
-              })
+              pending.requestedProtocol ?? pending.protocol,
+              originatingSession,
+            )
+            if (this.pendingInitializedNotification && !this.officialServer.hasSentInitializedNotification) {
+              this.pendingInitializedNotification = false
+              this.officialServer.send(
+                serializeJsonRpcLine({
+                  jsonrpc: '2.0',
+                  method: 'notifications/initialized',
+                }),
+              )
+              this.officialServer.markInitializedNotificationSent()
             }
-            this.releaseDirectInitLock()
+            if (this.directInitUpstreamId === pending.upstreamId) {
+              this.releaseDirectInitLock()
+            }
           } else {
             this.cache.put({
               method: pending.method,
@@ -854,16 +1027,60 @@ export class DaemonServer {
             })
           }
         }
-      } else if (pending.method === 'initialize') {
+      } else if (pending.method === 'initialize' && this.directInitUpstreamId === pending.upstreamId) {
         this.releaseDirectInitLock()
       }
 
-      const session = this.sessions.get(pending.sessionId)
-      if (session) {
-        const restored = rewriteMessageId(rawLine, meta, pending.originalId)
-        this.sendRawLineToSession(session, restored)
-        this.maybeEndHalfClosedSession(session)
+      if (!pending.detached) {
+        const session = this.sessions.get(pending.sessionId)
+        if (session) {
+          const restored = rewriteMessageId(rawLine, meta, pending.originalId)
+          this.sendRawLineToSession(session, restored)
+          this.maybeEndHalfClosedSession(session)
+        }
       }
+      return
+    }
+
+    // Server-initiated request (has method and id).
+    if (meta.hasMethod && meta.method && meta.hasId && meta.id !== undefined) {
+      if (meta.method === 'ping') {
+        this.officialServer.send(
+          serializeJsonRpcLine({
+            jsonrpc: '2.0',
+            id: meta.id,
+            result: {},
+          }),
+        )
+        return
+      }
+
+      const targetSession =
+        (this.lastActiveSessionId ? this.sessions.get(this.lastActiveSessionId) : undefined)
+        ?? this.sessions.values().next().value
+      if (!targetSession) {
+        this.officialServer.send(
+          serializeJsonRpcLine({
+            jsonrpc: '2.0',
+            id: meta.id,
+            error: {
+              code: -32601,
+              message: 'No connected MCP client session available to handle server request',
+            },
+          }),
+        )
+        return
+      }
+
+      const reverseId = `${REVERSE_REQ_PREFIX}${this.nextReverseReqSeq++}`
+      this.reversePending.set(reverseId, {
+        reverseId,
+        serverId: meta.id,
+        sessionId: targetSession.id,
+        serverGen: this.officialServer.generation,
+      })
+      const rewritten = rewriteMessageId(rawLine, meta, reverseId)
+      this.sendRawLineToSession(targetSession, rewritten)
       return
     }
 
@@ -875,13 +1092,57 @@ export class DaemonServer {
     }
   }
 
-  private handleOfficialServerExit(code: number | null, signal: NodeJS.Signals | null): void {
-    this.releaseDirectInitLock()
-    if (this.upstreamPending.size === 0) return
+  private handleOfficialServerExit(
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    exitedGen: number,
+    expectedStop: boolean,
+    exitInfo?: OfficialServerExitInfo,
+  ): void {
+    if (this.directInitUpstreamId !== null) {
+      const initPending = this.upstreamPending.get(this.directInitUpstreamId)
+      if (!initPending || initPending.sentServerGen === exitedGen) {
+        this.releaseDirectInitLock()
+      }
+    }
+
+    for (const [reverseId, entry] of Array.from(this.reversePending.entries())) {
+      if (entry.serverGen === exitedGen) {
+        this.reversePending.delete(reverseId)
+      }
+    }
+
+    const report = classifyOfficialServerFailure({
+      code,
+      signal,
+      expectedStop,
+      stderrTail: exitInfo?.stderrTail ?? this.officialServer.lastStderrTail,
+      logTail: exitInfo?.logTail ?? null,
+      mcpLogsDir: this.mcpLogsDir,
+      dataDir: this.dataDir,
+      serverExe: this.serverExe,
+      matlabExe: this.matlabExe,
+      pipeName: this.pipeName,
+    })
+
+    if (!expectedStop) {
+      flushDiagnosticsToPluginStatus(this.dataDir, {
+        reason: report.code,
+        error: report.cause ?? report.summary,
+        state: this.stateMachine.state,
+        diagnostics: this.diagnostics.snapshot(),
+      })
+    }
 
     const pendingList = Array.from(this.upstreamPending.values())
     for (const pending of pendingList) {
+      // Generation isolation: never fail requests that were queued for or sent
+      // to a newer official-server generation.
+      if (pending.sentServerGen !== exitedGen) {
+        continue
+      }
       this.finishPending(pending.upstreamId)
+      if (pending.detached) continue
       const session = this.sessions.get(pending.sessionId)
       if (session) {
         this.sendJsonToSession(session, {
@@ -889,11 +1150,38 @@ export class DaemonServer {
           id: pending.originalId,
           error: {
             code: -32603,
-            message: `Official MATLAB MCP server exited unexpectedly (code=${code}, signal=${signal})`,
+            message: expectedStop
+              ? 'Official MATLAB MCP server stopped while idle'
+              : formatAgentDiagnosticMessage(report),
+            data: {
+              plugin: 'dsh-matlab-lazy-mcp',
+              reason: report.code,
+              ...(report.cause ? { cause: report.cause } : {}),
+              context: report.context,
+              hints: report.hints,
+            },
           },
         })
         this.maybeEndHalfClosedSession(session)
       }
+    }
+  }
+
+  private addClientKey(clientKey: string, upstreamId: number): void {
+    let set = this.clientToUpstream.get(clientKey)
+    if (!set) {
+      set = new Set<number>()
+      this.clientToUpstream.set(clientKey, set)
+    }
+    set.add(upstreamId)
+  }
+
+  private removeClientKey(clientKey: string, upstreamId: number): void {
+    const set = this.clientToUpstream.get(clientKey)
+    if (!set) return
+    set.delete(upstreamId)
+    if (set.size === 0) {
+      this.clientToUpstream.delete(clientKey)
     }
   }
 
@@ -902,9 +1190,7 @@ export class DaemonServer {
     if (!pending) return undefined
 
     this.upstreamPending.delete(upstreamId)
-    if (this.clientToUpstream.get(pending.clientKey) === upstreamId) {
-      this.clientToUpstream.delete(pending.clientKey)
-    }
+    this.removeClientKey(pending.clientKey, upstreamId)
     this.serverInFlight.delete(pending.reqKey)
     if (pending.isMatlabMethod) {
       this.stateMachine.endRequest(pending.reqKey)
@@ -914,6 +1200,42 @@ export class DaemonServer {
     const session = this.sessions.get(pending.sessionId)
     session?.activeUpstreamIds.delete(upstreamId)
     return pending
+  }
+
+  private recordNegotiatedInit(
+    result: unknown,
+    requestedProtocol?: string,
+    session?: ClientSession,
+  ): string {
+    const resolvedProtocol =
+      extractResultProtocol(result)
+      ?? requestedProtocol
+      ?? this.lastInitProtocol
+      ?? '2024-11-05'
+    this.lastInitProtocol = resolvedProtocol
+    this.lastInitResult = result
+    if (session) {
+      session.lastInitProtocol = resolvedProtocol
+    }
+    const entries = [
+      {
+        method: 'initialize',
+        protocol: resolvedProtocol,
+        paramsKey: '{}',
+        result,
+      },
+    ]
+    const requested = requestedProtocol ?? extractResultProtocol(this.lastInitParams)
+    if (requested && requested !== resolvedProtocol) {
+      entries.push({
+        method: 'initialize',
+        protocol: requested,
+        paramsKey: '{}',
+        result,
+      })
+    }
+    this.cache.putMany(entries)
+    return resolvedProtocol
   }
 
   private async reclaimOfficialServerIfIdle(): Promise<void> {
@@ -943,7 +1265,8 @@ export class DaemonServer {
     }
   }
 
-  private acquireDirectInitLock(): void {
+  private acquireDirectInitLock(upstreamId: number): void {
+    this.directInitUpstreamId = upstreamId
     if (this.directInitInFlight) return
     this.directInitInFlight = new Promise<void>(resolve => {
       this.resolveDirectInit = resolve
@@ -951,6 +1274,8 @@ export class DaemonServer {
   }
 
   private releaseDirectInitLock(): void {
+    this.directInitUpstreamId = null
+    this.pendingInitializedNotification = false
     const resolve = this.resolveDirectInit
     this.resolveDirectInit = null
     this.directInitInFlight = null

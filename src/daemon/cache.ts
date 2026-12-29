@@ -1,8 +1,11 @@
-import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { atomicWriteFileSync } from '../utils/atomic-fs.js'
 
 export const CACHE_VERSION = 4
+export const MAX_CACHE_ENTRIES = 128
+const MAX_CONTENT_HASH_BYTES = 512 * 1024
 
 export const GATEWAY_CACHEABLE_METHODS = new Set<string>([
   'initialize',
@@ -71,15 +74,19 @@ function extractExtensionFiles(serverArgs: string[]): string[] {
   return files
 }
 
-function fileFingerprintPart(filePath: string): Record<string, unknown> {
+function fileFingerprintPart(filePath: string, includeContentHash = false): Record<string, unknown> {
   const resolved = path.resolve(filePath)
   try {
     const info = statSync(resolved)
-    return {
+    const part: Record<string, unknown> = {
       path: resolved.toLowerCase(),
       size: info.size,
       mtimeMs: info.mtimeMs,
     }
+    if (includeContentHash && info.isFile() && info.size <= MAX_CONTENT_HASH_BYTES) {
+      part.sha256 = createHash('sha256').update(readFileSync(resolved)).digest('hex')
+    }
+    return part
   } catch {
     return {
       path: resolved.toLowerCase(),
@@ -90,12 +97,13 @@ function fileFingerprintPart(filePath: string): Record<string, unknown> {
 
 /**
  * Compute a SHA-256 fingerprint over `serverExe` and every `--extension-file=`
- * manifest (path, size, mtimeMs) so upgrades automatically invalidate stale cache.
+ * manifest (including manifest content hash) so upgrades and in-place edits
+ * automatically invalidate stale cache.
  */
 export function computeCacheFingerprint(serverExe: string, serverArgs: string[]): string {
   const payload = {
-    serverExe: fileFingerprintPart(serverExe),
-    extensionFiles: extractExtensionFiles(serverArgs).map(fileFingerprintPart),
+    serverExe: fileFingerprintPart(serverExe, false),
+    extensionFiles: extractExtensionFiles(serverArgs).map(file => fileFingerprintPart(file, true)),
   }
   return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex')
 }
@@ -105,11 +113,17 @@ export interface FindCacheOptions {
   paramsKey?: string
 }
 
+function isCoreEntry(entry: CacheEntry): boolean {
+  if (entry.method === 'initialize') return true
+  if (entry.method === 'tools/list' && (entry.paramsKey ?? '{}') === '{}') return true
+  return false
+}
+
 /**
- * Memory + disk JSON-RPC discovery cache (`<stateDir>/gateway-cache.json`, v3).
+ * Memory + disk JSON-RPC discovery cache (`<stateDir>/gateway-cache.json`, v4).
  *
- * Uses atomic temp-file + rename persistence and always cleans up the temp file
- * on failure so `.tmp` files never accumulate.
+ * Uses atomic temp-file + rename persistence, content-hashed extension manifest
+ * fingerprinting, and bounded entry eviction while preserving core entries.
  */
 export class DiscoveryCache {
   readonly stateDir: string
@@ -163,32 +177,64 @@ export class DiscoveryCache {
   }
 
   put(entry: CacheEntry): void {
-    const normalized: CacheEntry = {
-      method: entry.method,
-      ...(entry.protocol !== undefined && entry.protocol !== '' ? { protocol: entry.protocol } : {}),
-      paramsKey: entry.paramsKey ?? '{}',
-      result: entry.result,
-      updatedAt: entry.updatedAt ?? new Date().toISOString(),
-    }
+    this.putMany([entry])
+  }
 
-    const index = this.entries.findIndex(existing => {
-      if (existing.method !== normalized.method) return false
-      if (existing.method === 'initialize') {
-        return (existing.protocol ?? '') === (normalized.protocol ?? '')
+  putMany(entries: CacheEntry[]): void {
+    let changed = false
+    for (const entry of entries) {
+      const normalized: CacheEntry = {
+        method: entry.method,
+        ...(entry.protocol !== undefined && entry.protocol !== '' ? { protocol: entry.protocol } : {}),
+        paramsKey: entry.paramsKey ?? '{}',
+        result: entry.result,
+        updatedAt: entry.updatedAt ?? new Date().toISOString(),
       }
-      return (
-        (existing.paramsKey ?? '{}') === (normalized.paramsKey ?? '{}')
-        && (existing.protocol ?? '') === (normalized.protocol ?? '')
-      )
-    })
 
-    if (index >= 0) {
-      this.entries[index] = normalized
-    } else {
-      this.entries.push(normalized)
+      const index = this.entries.findIndex(existing => {
+        if (existing.method !== normalized.method) return false
+        if (existing.method === 'initialize') {
+          return (existing.protocol ?? '') === (normalized.protocol ?? '')
+        }
+        return (
+          (existing.paramsKey ?? '{}') === (normalized.paramsKey ?? '{}')
+          && (existing.protocol ?? '') === (normalized.protocol ?? '')
+        )
+      })
+
+      if (index >= 0) {
+        const existing = this.entries[index]!
+        try {
+          if (JSON.stringify(existing.result) === JSON.stringify(normalized.result)) {
+            continue
+          }
+        } catch {
+          // Fall through and overwrite.
+        }
+        this.entries[index] = normalized
+        changed = true
+      } else {
+        this.entries.push(normalized)
+        changed = true
+      }
     }
 
-    this.save()
+    if (this.entries.length > MAX_CACHE_ENTRIES) {
+      this.evictExcess()
+      changed = true
+    }
+
+    if (changed) {
+      this.save()
+    }
+  }
+
+  private evictExcess(): void {
+    while (this.entries.length > MAX_CACHE_ENTRIES) {
+      const idx = this.entries.findIndex(entry => !isCoreEntry(entry))
+      if (idx < 0) break
+      this.entries.splice(idx, 1)
+    }
   }
 
   hasCore(protocol: string): boolean {
@@ -239,22 +285,15 @@ export class DiscoveryCache {
   }
 
   private save(): void {
-    const tmpFile = `${this.cacheFile}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
     try {
-      mkdirSync(this.stateDir, { recursive: true })
       const payload: PersistedCacheFile = {
         version: CACHE_VERSION,
         fingerprint: this.fingerprint,
         entries: this.entries,
       }
-      writeFileSync(tmpFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-      renameSync(tmpFile, this.cacheFile)
+      atomicWriteFileSync(this.cacheFile, `${JSON.stringify(payload, null, 2)}\n`)
     } catch {
-      try {
-        unlinkSync(tmpFile)
-      } catch {
-        // Best-effort cleanup of temp file.
-      }
+      // Best-effort cache persistence.
     }
   }
 }

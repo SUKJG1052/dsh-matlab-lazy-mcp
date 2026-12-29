@@ -56,15 +56,22 @@ async function main(): Promise<void> {
   const tmpMaxSizeMiB = envNumber('MATLAB_LAZY_TMP_MAX_MIB', 128)
   const sessionFile = envString('MATLAB_LAZY_SESSION_FILE')
   const shutdownGraceMs = envOptionalInt('MATLAB_LAZY_SHUTDOWN_GRACE_MS') ?? DEFAULT_SHUTDOWN_GRACE_MS
+  const initialClientTimeoutMs = envOptionalInt('MATLAB_LAZY_INITIAL_CLIENT_TIMEOUT_MS')
   const sessionWaitMs = envOptionalInt('MATLAB_LAZY_SESSION_WAIT_MS')
   const serverArgs = process.argv.slice(2)
   const mcpLogsDir = extractLogFolderArg(serverArgs) ?? path.join(dataDir, 'mcp-error-logs')
 
   const diagnostics = new DiagnosticRingBuffer()
+  let activeDaemon: DaemonServer | null = null
 
   function reportFatal(reason: string, error: unknown, state?: string): never {
     const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
     diagnostics.error(reason, { message })
+    try {
+      activeDaemon?.forceCleanupSync()
+    } catch {
+      // Best-effort cleanup before exiting.
+    }
     flushDiagnosticsToPluginStatus(dataDir, {
       reason,
       error: message,
@@ -92,8 +99,10 @@ async function main(): Promise<void> {
     sessionFile,
     sessionWaitMs,
     shutdownGraceMs,
+    initialClientTimeoutMs,
     diagnostics,
   })
+  activeDaemon = daemon
 
   process.on('uncaughtException', error => {
     reportFatal('daemon.uncaught_exception', error, daemon.matlabState)
@@ -114,6 +123,7 @@ async function main(): Promise<void> {
 
   process.on('SIGINT', () => handleSignal('SIGINT'))
   process.on('SIGTERM', () => handleSignal('SIGTERM'))
+  process.on('SIGBREAK', () => handleSignal('SIGBREAK'))
 
   try {
     await daemon.start()

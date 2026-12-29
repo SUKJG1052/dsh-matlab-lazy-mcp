@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -26,6 +26,19 @@ export interface StdioServerEntry {
   startupTimeoutMs: number
 }
 
+export type MatlabExeSource =
+  | 'config'
+  | 'env'
+  | 'matlab-root'
+  | 'path'
+  | 'program-files'
+  | 'missing'
+
+export interface MatlabRelease {
+  year: number
+  half: 0 | 1
+}
+
 export interface ResolvedRuntime {
   serverName: string
   idleTimeoutSeconds: number
@@ -41,7 +54,9 @@ export interface ResolvedRuntime {
   serverExe: string
   nodePath: string
   matlabExe: string | undefined
+  matlabExeSource: MatlabExeSource
   matlabExeMissing: boolean
+  configuredMatlabExeNotFound?: string
   workspace: string
   dataDir: string
   pipeName: string
@@ -122,6 +137,64 @@ function findOnPath(
   return undefined
 }
 
+const MATLAB_RELEASE_PATTERN = /^R(\d{4})([ab])$/i
+
+export function parseMatlabRelease(folderName: string): MatlabRelease | null {
+  const match = MATLAB_RELEASE_PATTERN.exec(folderName)
+  if (!match) return null
+  const year = Number(match[1])
+  if (!Number.isInteger(year)) return null
+  const half: 0 | 1 = match[2]!.toLowerCase() === 'b' ? 1 : 0
+  return { year, half }
+}
+
+/**
+ * Scan `<ProgramFiles>\MATLAB\R20*` (and `<ProgramFiles(x86)>\MATLAB\R20*`)
+ * only when those env vars are explicitly present in `env`.
+ * Prefers releases `>= R2023a` (required by `--matlab-session-mode=existing`),
+ * sorted descending by `(year, half)`.
+ */
+export function discoverMatlabInProgramFiles(
+  env: NodeJS.ProcessEnv | Record<string, string | undefined>,
+): string | undefined {
+  const roots = [envPath(env, 'ProgramFiles'), envPath(env, 'ProgramFiles(x86)')].filter(
+    (entry): entry is string => entry !== undefined,
+  )
+  const candidates: Array<{ exe: string; release: MatlabRelease }> = []
+
+  for (const root of roots) {
+    const matlabParent = path.join(root, 'MATLAB')
+    if (!isDirectory(matlabParent)) continue
+    let entries
+    try {
+      entries = readdirSync(matlabParent, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const release = parseMatlabRelease(entry.name)
+      if (!release) continue
+      const exe = path.join(matlabParent, entry.name, 'bin', 'matlab.exe')
+      if (isFile(exe)) {
+        candidates.push({ exe: path.normalize(exe), release })
+      }
+    }
+  }
+
+  if (candidates.length === 0) return undefined
+
+  candidates.sort((left, right) => {
+    if (left.release.year !== right.release.year) {
+      return right.release.year - left.release.year
+    }
+    return right.release.half - left.release.half
+  })
+
+  const supported = candidates.find(item => item.release.year >= 2023)
+  return (supported ?? candidates[0])!.exe
+}
+
 function configuredPath(
   value: unknown,
   label: string,
@@ -174,17 +247,35 @@ function assertDedicatedDataDir(
   env: NodeJS.ProcessEnv | Record<string, string | undefined>,
 ): string {
   const resolved = path.resolve(dataDir)
+  const resolvedLower = resolved.toLowerCase()
+  const windir = envPath(env, 'WINDIR') ?? envPath(env, 'SystemRoot')
   const forbidden = new Map<string, string | undefined>([
     ['a drive or share root', path.parse(resolved).root],
     ['the user home directory', path.resolve(homedir)],
-    ['the Windows directory', envPath(env, 'WINDIR') ?? envPath(env, 'SystemRoot')],
+    ['the Windows directory', windir],
+    ['the Program Files directory', envPath(env, 'ProgramFiles')],
+    ['the Program Files (x86) directory', envPath(env, 'ProgramFiles(x86)')],
+    ['the AppData directory', envPath(env, 'APPDATA')],
+    ['the LocalAppData directory', envPath(env, 'LOCALAPPDATA')],
     ['the DSH home directory', envPath(env, 'DSH_HOME')],
     ['the installed plugin package directory', path.resolve(packageDir)],
   ])
   for (const [label, candidate] of forbidden) {
-    if (candidate && path.resolve(candidate).toLowerCase() === resolved.toLowerCase()) {
+    if (candidate && path.resolve(candidate).toLowerCase() === resolvedLower) {
       throw new Error(
         `matlab-lazy-mcp: dataDir must be a dedicated directory, not ${label}: ${resolved}. `
+        + 'Choose a new or empty directory such as %DSH_HOME%\\matlab-lazy-mcp.',
+      )
+    }
+  }
+  if (windir) {
+    const windirResolved = path.resolve(windir).toLowerCase()
+    const windirPrefix = windirResolved.endsWith(path.sep)
+      ? windirResolved
+      : `${windirResolved}${path.sep}`
+    if (resolvedLower.startsWith(windirPrefix)) {
+      throw new Error(
+        `matlab-lazy-mcp: dataDir must be a dedicated directory, not inside the Windows directory: ${resolved}. `
         + 'Choose a new or empty directory such as %DSH_HOME%\\matlab-lazy-mcp.',
       )
     }
@@ -193,17 +284,23 @@ function assertDedicatedDataDir(
 }
 
 /**
- * Validate the 80-character Windows `AF_UNIX` socket path limit for
+ * Validate the 80-byte Windows `AF_UNIX` socket path limit for
  * `--log-folder` upfront at config resolution time.
  */
 export function assertLogFolderLength(mcpLogsDir: string): void {
-  if (mcpLogsDir.length > LOG_FOLDER_MAX_PATH) {
+  const charLen = mcpLogsDir.length
+  const byteLen = Buffer.byteLength(mcpLogsDir, 'utf8')
+  const effectiveLen = Math.max(charLen, byteLen)
+  if (effectiveLen > LOG_FOLDER_MAX_PATH) {
+    const detail = byteLen > charLen
+      ? `${charLen} characters (${byteLen} UTF-8 bytes)`
+      : `${charLen} characters`
     throw new RangeError(
       `matlab-lazy-mcp: log folder path is too long for the official server: `
-      + `${mcpLogsDir} is ${mcpLogsDir.length} characters, the limit is ${LOG_FOLDER_MAX_PATH} `
+      + `${mcpLogsDir} is ${detail}, the limit is ${LOG_FOLDER_MAX_PATH} `
       + '(its watchdog socket must fit the Windows AF_UNIX path limit). '
       + `Set config.dataDir to a shorter directory so that <dataDir>${path.sep}mcp-error-logs `
-      + `stays within ${LOG_FOLDER_MAX_PATH} characters.`,
+      + `stays within ${LOG_FOLDER_MAX_PATH} bytes.`,
     )
   }
 }
@@ -333,17 +430,42 @@ export function resolveRuntime({
     }
   }
 
+  const configuredMatlab = configuredPath(rawConfig.matlabExe, 'matlabExe', packageDir, homedir)
+  const envMatlabMcp = configuredPath(envPath(env, 'MATLAB_MCP_MATLAB_EXE'), 'MATLAB_MCP_MATLAB_EXE', packageDir, homedir)
+  const envMatlabLazy = configuredPath(envPath(env, 'MATLAB_LAZY_MATLAB_EXE'), 'MATLAB_LAZY_MATLAB_EXE', packageDir, homedir)
   const matlabRoot = envPath(env, 'MATLAB_ROOT')
+  const matlabRootExe = matlabRoot ? path.join(matlabRoot, 'bin', 'matlab.exe') : undefined
   const matlabOnPath = findOnPath('matlab.exe', env)
+  const matlabInProgramFiles = discoverMatlabInProgramFiles(env)
+
   // MATLAB is a deferred dependency: missing MATLAB still allows plugin & skill
   // registration and returns an actionable error on the first MATLAB tool call.
-  const matlabExe = firstFile([
-    configuredPath(rawConfig.matlabExe, 'matlabExe', packageDir, homedir),
-    configuredPath(envPath(env, 'MATLAB_MCP_MATLAB_EXE'), 'MATLAB_MCP_MATLAB_EXE', packageDir, homedir),
-    configuredPath(envPath(env, 'MATLAB_LAZY_MATLAB_EXE'), 'MATLAB_LAZY_MATLAB_EXE', packageDir, homedir),
-    matlabRoot ? path.join(matlabRoot, 'bin', 'matlab.exe') : undefined,
-    matlabOnPath,
-  ])
+  let matlabExe: string | undefined
+  let matlabExeSource: MatlabExeSource = 'missing'
+  let configuredMatlabExeNotFound: string | undefined
+
+  if (configuredMatlab && isFile(configuredMatlab)) {
+    matlabExe = path.normalize(configuredMatlab)
+    matlabExeSource = 'config'
+  } else {
+    if (configuredMatlab) {
+      configuredMatlabExeNotFound = configuredMatlab
+    }
+    const envMatch = firstFile([envMatlabMcp, envMatlabLazy])
+    if (envMatch) {
+      matlabExe = envMatch
+      matlabExeSource = 'env'
+    } else if (matlabRootExe && isFile(matlabRootExe)) {
+      matlabExe = path.normalize(matlabRootExe)
+      matlabExeSource = 'matlab-root'
+    } else if (matlabOnPath) {
+      matlabExe = path.normalize(matlabOnPath)
+      matlabExeSource = 'path'
+    } else if (matlabInProgramFiles) {
+      matlabExe = matlabInProgramFiles
+      matlabExeSource = 'program-files'
+    }
+  }
   const matlabExeMissing = matlabExe === undefined
 
   const stateDir = path.join(dataDir, 'state')
@@ -394,7 +516,9 @@ export function resolveRuntime({
     serverExe,
     nodePath,
     matlabExe,
+    matlabExeSource,
     matlabExeMissing,
+    ...(configuredMatlabExeNotFound !== undefined ? { configuredMatlabExeNotFound } : {}),
     workspace,
     dataDir,
     pipeName,

@@ -1,8 +1,7 @@
-import { randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { cleanupTmpIfNeeded } from '../matlab/cleanup.js'
 import type { MatlabProcessManager } from '../matlab/process.js'
+import { atomicWriteFileSync, readJsonObjectSafe } from '../utils/atomic-fs.js'
 
 export type MatlabState = 'IDLE' | 'STARTING' | 'RUNNING' | 'STOPPING'
 
@@ -89,18 +88,8 @@ export function flushDiagnosticsToPluginStatus(
   summary: PluginStatusDiagnosticSummary,
 ): void {
   const statusFile = path.join(dataDir, 'plugin-status.json')
-  const tmpFile = `${statusFile}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
   try {
-    mkdirSync(dataDir, { recursive: true })
-    let existing: Record<string, unknown> = {}
-    try {
-      const parsed = JSON.parse(readFileSync(statusFile, 'utf8')) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        existing = parsed as Record<string, unknown>
-      }
-    } catch {
-      // File may not exist or may be unreadable; start from fresh object.
-    }
+    const existing = readJsonObjectSafe(statusFile) ?? {}
 
     const boundedDiagnostics = Array.isArray(summary.diagnostics)
       ? summary.diagnostics.slice(-MAX_FLUSHED_DIAGNOSTIC_ENTRIES)
@@ -128,14 +117,9 @@ export function flushDiagnosticsToPluginStatus(
       daemonDiagnostics,
     }
 
-    writeFileSync(tmpFile, `${JSON.stringify(updated, null, 2)}\n`, 'utf8')
-    renameSync(tmpFile, statusFile)
+    atomicWriteFileSync(statusFile, `${JSON.stringify(updated, null, 2)}\n`)
   } catch {
-    try {
-      unlinkSync(tmpFile)
-    } catch {
-      // Best-effort temp cleanup.
-    }
+    // Best-effort diagnostics flush.
   }
 }
 
@@ -263,16 +247,17 @@ export class MatlabStateMachine {
           return
         }
         const healthy = await this.processManager.isHealthy()
+        // Re-check state after await in case another caller transitioned first.
+        if (this.currentState() !== 'RUNNING') {
+          continue
+        }
         if (healthy) {
           this.lastHealthCheckMs = this.now()
           this.touchActivity()
           return
         }
-        // Re-check state after await in case another caller transitioned first.
-        if (this._state === 'RUNNING') {
-          this.diagnostics.warn('matlab.admission_health_failed')
-          this.transition('IDLE', 'health-check-failed')
-        }
+        this.diagnostics.warn('matlab.admission_health_failed')
+        this.transition('IDLE', 'health-check-failed')
         continue
       }
 
@@ -395,7 +380,12 @@ export class MatlabStateMachine {
 
     void this.stop('idle-timeout')
       .then(async () => {
-        if (!this.disposed && this._state === 'IDLE' && this.inFlight.size === 0) {
+        if (
+          !this.disposed
+          && this._state === 'IDLE'
+          && this.inFlight.size === 0
+          && (!this.canIdleStop || this.canIdleStop())
+        ) {
           await this.onIdleStopped?.()
         }
       })
